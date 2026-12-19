@@ -1,0 +1,10 @@
+{
+  "FileVersion": 3,
+  "Version": 11,
+  "VersionName": "0.11.0",
+  "FriendlyName": "MPGlass",
+  "Description": "Planar glass fracture, support and ballistic debris.",
+  "Category": "Gameplay",
+  "CanContainContent": true,
+  "Modules": [{"Name":"MPGlass","Type":"Runtime","LoadingPhase":"PreDefault"}]
+}

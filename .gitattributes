@@ -1,0 +1,11 @@
+* text=auto
+*.uasset binary
+*.umap binary
+*.cpp text eol=lf
+*.h text eol=lf
+*.cs text eol=lf
+*.hlsl text eol=lf
+*.py text eol=lf
+*.uplugin text eol=lf
+*.md text eol=lf
+LICENSE text eol=lf
