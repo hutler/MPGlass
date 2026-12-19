@@ -52,7 +52,7 @@ void FSheet::CutSegment(FVector2D A,FVector2D B,FBond Seam,bool bFirst,TArray<in
     const FBox2D Box=FBox2D(A.ComponentMin(B),A.ComponentMax(B)).ExpandBy(Eps);
     const int32 Limit=Candidates.Num();
     const float InitialStrength=Seam.Strength;
-    for (int32 Index=0;Index<Limit;++Index)
+    for (int32 Index=0;Index<Limit && Cells.Num()<32768;++Index)
     {
         const int32 Id=Candidates[Index];
         const FCell& C=Cells[Id];
@@ -178,9 +178,13 @@ void FSheet::CutWeb(FVector2D P,float Power)
         }
         return Length;
     };
-    constexpr int Rays=24;
-    FVector2D Dir[Rays];
-    double Reach[Rays];
+    if (Cells.Num()>=32768) return;
+    const int32 Rays=WebSettings.FollowupRays;
+    TArray<FVector2D,TInlineAllocator<48>> Dir;
+    TArray<double,TInlineAllocator<48>> Reach,R;
+    Dir.SetNum(Rays);
+    Reach.SetNum(Rays);
+    R.SetNum(Rays);
     const double Phase=Stream.FRand()*2*UE_DOUBLE_PI;
     const double Scale=FMath::Sqrt(Power);
     // Collect once for the spokes and once per ring. Both children of every
@@ -200,7 +204,7 @@ void FSheet::CutWeb(FVector2D P,float Power)
     Seam.Line=EFractureLine::Ray;
     for (int i=0;i<Rays;++i)
     {
-        const double Angle=Phase+(i+Stream.FRandRange(-.36f,.36f))*2*UE_DOUBLE_PI/Rays;
+        const double Angle=Phase+(i+Stream.FRandRange(-.36f,.36f)*WebSettings.AngleJitter)*2*UE_DOUBLE_PI/Rays;
         Dir[i]={FMath::Cos(Angle),FMath::Sin(Angle)};
         Seam.Variation=Stream.FRand();
         Seam.RayWeight=Stream.FRandRange(.11f,.55f)+(i%3==0?.46f:0.f);
@@ -210,11 +214,12 @@ void FSheet::CutWeb(FVector2D P,float Power)
     }
     Seam.Line=EFractureLine::Arc;
     Seam.RayWeight=0;
-    for (double Radius:{2.,4.7,8.,12.5,18.,25.,34.,44.})
+    for (double Radius:WebSettings.RingRadii)
     {
-        double R[Rays];
-        for (int i=0;i<Rays;++i) R[i]=Radius*Scale*Stream.FRandRange(.89f,1.11f);
-        Collect(1.12*Radius*Scale);
+        const double Jitter=.11*WebSettings.RingJitter;
+        for (int i=0;i<Rays;++i)
+            R[i]=Radius*Scale*(1.+(Stream.FRandRange(.89f,1.11f)-1.)*WebSettings.RingJitter);
+        Collect((1.01+Jitter)*Radius*Scale);
         for (int i=0;i<Rays;++i)
         {
             const int j=(i+1)%Rays;

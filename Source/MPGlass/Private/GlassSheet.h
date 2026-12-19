@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "MPGlassProfile.h"
 
 namespace MPGlass
 {
@@ -35,6 +36,8 @@ struct FBond
 // Local XZ coordinates, centimetres. No dependency on scene collision or rendering.
 struct FSheet
 {
+    FMPGlassWebSettings WebSettings;
+    bool bPreservePane=false;
     FVector2D HalfSize = FVector2D(60,110);
     TArray<FCell> Cells;
     TArray<FBond> Bonds;
@@ -48,7 +51,7 @@ struct FSheet
     void Impact(FVector2D P, float Energy, TArray<int32>& Detached);
     void ReleaseUnsupported(TArray<int32>& Detached);
     // Each group moves as one piece. Broken bonds never join two cells.
-    TArray<TArray<int32>> GroupDebris(const TArray<int32>& Detached) const;
+    TArray<TArray<int32>> GroupDebris(const TArray<int32>& Detached,const FMPGlassShardSettings& Settings={}) const;
 private:
     int32 PatternSeed = 0;
     void CutWeb(FVector2D P, float Power);

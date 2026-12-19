@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "MPGlassProfile.h"
 #include "MPGlassPane.generated.h"
 
 class UGlassRenderComponent;
@@ -25,6 +26,45 @@ enum class EMPGlassDebris : uint8
     Adaptive         // Full flight near any local player, sparse in the distance.
 };
 
+UENUM(BlueprintType)
+enum class EMPGlassPhase : uint8 { Intact, Damaged, Shattered };
+
+/** Replicated only on setup/reset. No UObject references or visual settings. */
+USTRUCT()
+struct FMPGlassNetSetup
+{
+    GENERATED_BODY()
+    UPROPERTY()
+    uint32 Generation=0;
+    UPROPERTY()
+    FVector2D Size=FVector2D(124,220);
+    UPROPERTY()
+    int32 Seed=47;
+    UPROPERTY()
+    FMPGlassWebSettings Web;
+};
+
+/** Latest authoritative result. Multiple hits may coalesce between net updates. */
+USTRUCT()
+struct FMPGlassNetHit
+{
+    GENERATED_BODY()
+    UPROPERTY()
+    uint32 Generation=0;
+    UPROPERTY()
+    int32 Count=0;
+    UPROPERTY()
+    EMPGlassPhase Phase=EMPGlassPhase::Intact;
+    UPROPERTY()
+    uint16 X=0;
+    UPROPERTY()
+    uint16 Z=0;
+    UPROPERTY()
+    uint8 Energy=0;
+    UPROPERTY()
+    bool bReverse=false;
+};
+
 /** Local XZ pane centered on the actor. Dimensions are in centimetres. */
 UCLASS(Blueprintable)
 class MPGLASS_API AMPGlassPane : public AActor
@@ -36,6 +76,33 @@ public:
     virtual void OnConstruction(const FTransform& Transform) override;
     virtual void BeginPlay() override;
     virtual void Tick(float DeltaSeconds) override;
+    virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+    /** Optional shared preset. Web properties take effect on reset. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass|Profile")
+    TObjectPtr<UMPGlassProfile> Profile;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass|Profile")
+    bool bOverrideWeb=false;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass|Profile")
+    FMPGlassWebSettings Web;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass|Profile")
+    bool bOverrideShards=false;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass|Profile")
+    FMPGlassShardSettings Shards;
+
+    UFUNCTION(BlueprintPure, Category="Glass")
+    EMPGlassPhase GetGlassPhase() const;
+
+    UFUNCTION(BlueprintPure, Category="Glass")
+    FMPGlassWebSettings GetActiveWeb() const;
+
+    UFUNCTION(BlueprintPure, Category="Glass")
+    FMPGlassShardSettings GetShardSettings() const;
+
+    UFUNCTION(BlueprintPure, Category="Glass|Network")
+    int32 GetGlassGeneration() const { return int32(NetHit.Generation); }
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass", meta=(ClampMin="10",ClampMax="1000"))
     FVector2D Size = FVector2D(124,220);
@@ -56,7 +123,7 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass|Performance", meta=(ClampMin="0.1",ClampMax="4"))
     float ShardScale = 2.f;
 
-    /** Additional percentage removed after selecting one representative per triple. */
+    /** Additional percentage removed after the Keep One In selection. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Glass|Performance", meta=(ClampMin="0",ClampMax="99"))
     int32 ExtraCullPercent = 20;
 
@@ -126,6 +193,21 @@ public:
 
 private:
     friend class UGlassGroupSubsystem;
+    UPROPERTY(ReplicatedUsing=OnRep_Glass)
+    FMPGlassNetSetup NetSetup;
+    UPROPERTY(ReplicatedUsing=OnRep_Glass)
+    FMPGlassNetHit NetHit;
+
+    UFUNCTION()
+    void OnRep_Glass();
+
+    bool bNetReady=false;
+    uint32 AppliedGeneration=0;
+    int32 AppliedCount=0;
+    bool IsGlassReplica() const;
+    void ResetLocal();
+    void NotifyNetHit(FVector Hit,FVector Direction,float Energy);
+    static int32 ShootInternal(TConstArrayView<FMPGlassShot> Shots,const FMPGlassNetHit* Replay,bool bSilent);
     double FlightStart() const;
     UPROPERTY(VisibleAnywhere, Category="Glass")
     TObjectPtr<UGlassRenderComponent> RenderSurface;
@@ -152,4 +234,13 @@ private:
     void RefreshLOD();
     void UpdateGround();
     void ApplyHit(FMPGlassWork& Work);
+};
+
+/** Opt-in replicated pane. Shoot and reset on the server via an owned weapon or pawn. */
+UCLASS(Blueprintable)
+class MPGLASS_API AMPGlassReplicatedPane : public AMPGlassPane
+{
+    GENERATED_BODY()
+public:
+    AMPGlassReplicatedPane();
 };

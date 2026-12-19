@@ -1,4 +1,5 @@
 #include "MPGlassPane.h"
+#include "Net/UnrealNetwork.h"
 #include "Async/ParallelFor.h"
 #include "GlassSheet.h"
 #include "GameFramework/PlayerController.h"
@@ -269,18 +270,127 @@ void AMPGlassPane::OnConstruction(const FTransform& Transform)
     ResetGlass();
 }
 
+AMPGlassReplicatedPane::AMPGlassReplicatedPane()
+{
+    bReplicates=true;
+    SetReplicateMovement(false);
+    SetNetUpdateFrequency(15.f);
+}
+
+void AMPGlassPane::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+    Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+    DOREPLIFETIME(AMPGlassPane,NetSetup);
+    DOREPLIFETIME(AMPGlassPane,NetHit);
+}
+
+bool AMPGlassPane::IsGlassReplica() const
+{
+    return GetIsReplicated() && GetNetMode()==NM_Client;
+}
+
+EMPGlassPhase AMPGlassPane::GetGlassPhase() const
+{
+    if (IsGlassReplica()) return NetHit.Phase;
+    return IsFullyShattered()?EMPGlassPhase::Shattered:
+        (GetImpactCount()?EMPGlassPhase::Damaged:EMPGlassPhase::Intact);
+}
+
+FMPGlassWebSettings AMPGlassPane::GetActiveWeb() const
+{
+    return State?State->Sheet.WebSettings:Web;
+}
+
+FMPGlassShardSettings AMPGlassPane::GetShardSettings() const
+{
+    auto Result=Profile && !bOverrideShards?Profile->Shards:Shards;
+    Result.Sanitize();
+    return Result;
+}
+
 void AMPGlassPane::BeginPlay()
 {
     Super::BeginPlay();
-    ResetGlass();
+    bNetReady=true;
+    if (IsGlassReplica())
+    {
+        ResetLocal();
+        OnRep_Glass();
+    }
+    else ResetGlass();
 }
 
 void AMPGlassPane::ResetGlass()
+{
+    if (bNetReady && IsGlassReplica()) return;
+    ResetLocal();
+    if (!bNetReady || !GetIsReplicated() || !HasAuthority()) return;
+    FlushNetDormancy();
+    if (++NetSetup.Generation==0) ++NetSetup.Generation;
+    NetSetup.Size=State->Sheet.HalfSize*2.;
+    NetSetup.Seed=Seed;
+    NetSetup.Web=State->Sheet.WebSettings;
+    NetHit=FMPGlassNetHit{};
+    NetHit.Generation=NetSetup.Generation;
+    ForceNetUpdate();
+}
+
+void AMPGlassPane::NotifyNetHit(FVector Hit,FVector Direction,float Energy)
+{
+    if (!bNetReady || !GetIsReplicated() || !HasAuthority()) return;
+    FlushNetDormancy();
+    const auto Local=GetActorTransform().InverseTransformPosition(Hit);
+    auto Pack=[](double P,double Span)
+    {
+        return uint16(FMath::RoundToInt(FMath::Clamp(.5+P/Span,0.,1.)*65535.));
+    };
+    NetHit.X=Pack(Local.X,NetSetup.Size.X);
+    NetHit.Z=Pack(Local.Z,NetSetup.Size.Y);
+    NetHit.Energy=uint8(FMath::Clamp(FMath::RoundToInt(FMath::Min(Energy,3.f)*85.f),1,255));
+    NetHit.bReverse=GetActorTransform().InverseTransformVector(Direction).Y<0;
+    NetHit.Count=GetImpactCount();
+    NetHit.Phase=GetGlassPhase();
+    ForceNetUpdate();
+}
+
+void AMPGlassPane::OnRep_Glass()
+{
+    // Both RepNotifies enter here; never combine a hit with the previous profile.
+    if (!bNetReady || !IsGlassReplica() || !NetHit.Generation ||
+        NetSetup.Generation!=NetHit.Generation) return;
+    const bool bInitial=AppliedGeneration==0;
+    if (AppliedGeneration!=NetHit.Generation)
+    {
+        Size=NetSetup.Size;
+        Seed=NetSetup.Seed;
+        ResetLocal();
+        State->Sheet.WebSettings=NetSetup.Web;
+        State->Sheet.WebSettings.Sanitize();
+        AppliedGeneration=NetHit.Generation;
+        AppliedCount=0;
+    }
+    if (NetHit.Count<=AppliedCount) return;
+    AppliedCount=NetHit.Count;
+    const auto H=State->Sheet.HalfSize;
+    const auto Unpack=[](uint16 N,double Extent)
+    {
+        return FMath::Clamp((double(N)/65535.*2.-1.)*Extent,-Extent+.001,Extent-.001);
+    };
+    const FVector P(Unpack(NetHit.X,H.X),0,Unpack(NetHit.Z,H.Y));
+    const FVector D(0,NetHit.bReverse?-10.:10.,0);
+    const auto T=GetActorTransform();
+    const FMPGlassShot Shot{this,T.TransformPosition(P-D),T.TransformPosition(P+D),NetHit.Energy/85.f};
+    ShootInternal(MakeArrayView(&Shot,1),&NetHit,bInitial);
+}
+
+void AMPGlassPane::ResetLocal()
 {
     if (ViewTimer.IsValid() && GetWorld()) GetWorldTimerManager().ClearTimer(ViewTimer);
     SetActorTickEnabled(false);
     State=MakeShared<FMPGlassState>();
     State->Sheet.HalfSize=FVector2D(FMath::Clamp(Size.X,10.,1000.),FMath::Clamp(Size.Y,10.,1000.))*.5;
+    State->Sheet.WebSettings=Profile && !bOverrideWeb?Profile->Web:Web;
+    State->Sheet.WebSettings.Sanitize();
     State->Random.Initialize(Seed);
     if (IsValid(FlightMesh))
     {
@@ -361,6 +471,7 @@ int32 AMPGlassPane::GetLastUpdatedRegionCount() const
 
 int32 AMPGlassPane::GetImpactCount() const
 {
+    if (bNetReady && IsGlassReplica()) return AppliedCount;
     return State ? State->Sheet.Impacts.Num() : 0;
 }
 
@@ -404,6 +515,8 @@ struct FMPGlassWork
     int32 Seed;
     FColor Color;
     bool bSparse=false;
+    FMPGlassShardSettings Settings;
+    bool bReplica=false,bFinish=false,bSilent=false;
     float ShardScale=1.f;
     int32 ExtraCullPercent=0;
     bool bLODChange=false;
@@ -427,10 +540,27 @@ void FMPGlassWork::PrepareGeometry()
         State->InitialScale=T.GetScale3D();
     }
     TArray<int32> Detached;
+    Sheet.bPreservePane=bReplica && !bFinish;
     Sheet.Impact(Point,Energy,Detached);
+    if (bFinish && Sheet.AttachedCount)
+    {
+        // Even a last hit over an earlier local hole must open the entire pane.
+        for (auto& Edge:Sheet.Bonds) if (Edge.bFrame) Edge.Strength=0;
+        Sheet.ReleaseUnsupported(Detached);
+    }
+    if (bSilent)
+    {
+        if (!Sheet.AttachedCount)
+        {
+            State->FinalCells=Sheet.Cells.Num();
+            Sheet.Cells.Empty();
+            Sheet.Bonds.Empty();
+        }
+        return;
+    }
     State->ShardForCell.Init(INDEX_NONE,Sheet.Cells.Num());
     auto& Rand=State->Random;
-    for (auto& Group:Sheet.GroupDebris(Detached))
+    for (auto& Group:Sheet.GroupDebris(Detached,Settings))
     {
         const int32 ShardId=State->Shards.AddDefaulted();
         FShard& S=State->Shards[ShardId];
@@ -451,9 +581,10 @@ void FMPGlassWork::PrepareGeometry()
         const double Kick=FMath::Clamp(1.-Distance/75.,.09,1.)*FMath::Min(3.f,Energy);
         // A brief wave of separation travels out from the hit. TraceGlass already
         // sees the opening during this purely visual delay.
-        S.Delay=FMath::Min(.135,Distance*.00085)*Rand.FRandRange(.7f,1.3f);
+        S.Delay=FMath::Min(.135,Distance*.00085)*Settings.DelayScale*Rand.FRandRange(.7f,1.3f);
         S.Velocity=Kick*(Direction*Rand.FRandRange(60,260)
-            +Delta.GetSafeNormal()*Rand.FRandRange(40,190))+Rand.VRand()*Rand.FRandRange(36,90);
+            +Delta.GetSafeNormal()*Rand.FRandRange(40,190))+Rand.VRand()*Rand.FRandRange(36,90)*Settings.ScatterScale;
+        S.Velocity*=Settings.SpeedScale;
     }
 }
 
@@ -552,18 +683,18 @@ void FMPGlassWork::PrepareSheet()
 void FMPGlassWork::PrepareFlight()
 {
     const auto& Sheet=State->Sheet;
-    // Keep one deterministic representative from each consecutive triple.
+    // Keep one deterministic representative per configurable group.
     // Prefer larger silhouettes, without disturbing the fracture RNG.
     const int32 Count=State->Shards.Num();
     if (!Count) return;
     const int32 LOD=State->LOD;
     TBitArray<> Keep(false,Count);
     TArray<int32,TInlineAllocator<64>> Candidates;
-    for (int32 Start=0;Start<Count;Start+=3)
+    for (int32 Start=0;Start<Count;Start+=Settings.KeepOneIn)
     {
         int32 Winner=Start;
         double Best=-1.;
-        for (int32 i=Start;i<FMath::Min(Start+3,Count);++i)
+        for (int32 i=Start;i<FMath::Min(Start+Settings.KeepOneIn,Count);++i)
         {
             double Area=0;
             for (int32 Id:State->Shards[i].Cells) Area+=Sheet.Cells[Id].Area;
@@ -734,6 +865,11 @@ bool AMPGlassPane::ShootGlass(FVector Start,FVector End,float Energy)
 
 int32 AMPGlassPane::ShootBatch(TConstArrayView<FMPGlassShot> Shots)
 {
+    return ShootInternal(Shots,nullptr,false);
+}
+
+int32 AMPGlassPane::ShootInternal(TConstArrayView<FMPGlassShot> Shots,const FMPGlassNetHit* Replay,bool bSilent)
+{
     check(IsInGameThread());
     const bool bProfile=IsBenchmark() && Shots.Num()==1;
     const double Begin=bProfile?FPlatformTime::Seconds():0.;
@@ -760,9 +896,16 @@ int32 AMPGlassPane::ShootBatch(TConstArrayView<FMPGlassShot> Shots)
     {
         AMPGlassPane* Pane=Shot.Pane;
         FVector Hit;
-        if (!IsValid(Pane) || Shot.Energy<=0 || !Pane->TraceGlass(Shot.Start,Shot.End,Hit)) continue;
+        if (!IsValid(Pane) || !Pane->State || !FMath::IsFinite(Shot.Energy) || Shot.Energy<=0 ||
+            Shot.Start.ContainsNaN() || Shot.End.ContainsNaN() || (!Replay && Pane->IsGlassReplica())) continue;
+        if (Replay) Hit=(Shot.Start+Shot.End)*.5;
+        else if (!Pane->TraceGlass(Shot.Start,Shot.End,Hit)) continue;
         auto& Job=Jobs.AddDefaulted_GetRef();
         Job.State=Pane->State.Get();
+        Job.bReplica=Replay!=nullptr;
+        Job.bSilent=bSilent;
+        Job.bFinish=Replay && Replay->Phase==EMPGlassPhase::Shattered;
+        Job.Settings=Pane->GetShardSettings();
         auto& Data=*Job.State;
         const int32 LOD=Pane->ChooseLOD();
         Job.bLODChange=Data.LOD!=LOD;
@@ -796,7 +939,7 @@ int32 AMPGlassPane::ShootBatch(TConstArrayView<FMPGlassShot> Shots)
                 if (!Job.bSparse) break;
             }
         }
-        Job.Seed=Pane->Seed;
+        Job.Seed=Pane->GetIsReplicated() && Pane->bNetReady?Pane->NetSetup.Seed:Pane->Seed;
         Job.Energy=Shot.Energy;
         Job.FloorWorldZ=Pane->FloorWorldZ;
         Job.Color=Pane->Tint.ToFColor(false);
@@ -809,6 +952,7 @@ int32 AMPGlassPane::ShootBatch(TConstArrayView<FMPGlassShot> Shots)
         Work.PrepareGeometry();
         const double Time=bProfile?FPlatformTime::Seconds():0.;
         Work.PrepareSheet();
+        if (Work.bFinish && !Work.Updated) Work.Updated=1; // Clear a late joiner’s intact quad.
         if (bProfile)
         {
             Work.GeometryMs=1000*(Time-Begin);
@@ -818,7 +962,12 @@ int32 AMPGlassPane::ShootBatch(TConstArrayView<FMPGlassShot> Shots)
     };
     if (Jobs.Num()==1) Prepare(0);
     else ParallelFor(Jobs.Num(),Prepare,EParallelForFlags::Unbalanced);
-    for (int32 i=0;i<Jobs.Num();++i) Targets[i]->ApplyHit(Jobs[i]);
+    for (int32 i=0;i<Jobs.Num();++i)
+    {
+        auto& Job=Jobs[i];
+        Targets[i]->ApplyHit(Job);
+        if (!Replay) Targets[i]->NotifyNetHit(Job.Hit,Job.Direction,Job.Energy);
+    }
     if (bProfile)
     {
         const double Total=1000*(FPlatformTime::Seconds()-Begin);

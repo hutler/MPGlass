@@ -4,6 +4,47 @@
 #include "GlassRenderComponent.h"
 #include "GlassGroupSubsystem.h"
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMPGlassProfileTest,"MPGlass.Sheet.ProfileLimits",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMPGlassProfileTest::RunTest(const FString& Parameters)
+{
+    using namespace MPGlass;
+    FMPGlassWebSettings W;
+    W.FirstRays=-1;
+    W.FollowupRays=9999;
+    W.RingSpacing=0;
+    W.RingRadii={4,2,2,999,-1,8};
+    W.Sanitize();
+    TestTrue(TEXT("Safe ray counts and step"),W.FirstRays==12 && W.FollowupRays==48 && W.RingSpacing==.5f);
+    TestTrue(TEXT("Sorted usable rings"),W.RingRadii==TArray<float>{2,4,8});
+    FMPGlassShardSettings S;
+    S.MaxCells=0;
+    S.KeepOneIn=0;
+    S.Sanitize();
+    TestTrue(TEXT("Nonzero budgets"),S.MaxCells==1 && S.KeepOneIn==1);
+    for (int32 N:{12,28,64})
+    for (float Spacing:{.5f,1.f,3.f})
+    {
+        FSheet Sheet;
+        Sheet.WebSettings=W;
+        Sheet.WebSettings.FirstRays=N;
+        Sheet.WebSettings.RingSpacing=Spacing;
+        Sheet.WebSettings.AngleJitter=1.15f;
+        Sheet.WebSettings.RingJitter=1.5f;
+        Sheet.WebSettings.MinSupport=1;
+        Sheet.Generate({-50,97},25);
+        double Area=0;
+        for (auto& Cell:Sheet.Cells) Area+=Cell.Area;
+        TestTrue(TEXT("Extreme web covers entire pane"),FMath::Abs(Area-26400.)<.1);
+        TArray<int32> Detached;
+        Sheet.Impact({-50,97},1,Detached);
+        TestEqual(TEXT("One-hit support preset"),Sheet.AttachedCount,0);
+        TestEqual(TEXT("Single-cell shard preset"),Sheet.GroupDebris(Detached,S).Num(),Detached.Num());
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMPAdaptiveGroupTest, "MPGlass.Render.AdaptiveGroups",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

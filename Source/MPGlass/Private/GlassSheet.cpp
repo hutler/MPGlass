@@ -32,14 +32,19 @@ void FSheet::Generate(FVector2D Origin, int32 Seed)
     PatternSeed=Seed;
     RemainingFraction=SupportFraction=1;
     FRandomStream Stream(Seed);
-    constexpr int Rays=32;
-    FVector2D Directions[Rays], Inner[Rays], Outer[Rays];
-    float RayWeight[Rays];
+    WebSettings.Sanitize();
+    const int32 Rays=WebSettings.FirstRays;
+    TArray<FVector2D,TInlineAllocator<64>> Directions,Inner,Outer;
+    TArray<float,TInlineAllocator<64>> RayWeight;
+    Directions.SetNum(Rays);
+    Inner.SetNum(Rays);
+    Outer.SetNum(Rays);
+    RayWeight.SetNum(Rays);
     FRandomStream Pattern(Seed^0x375A9);
     const double Phase=Stream.FRand()*2*UE_DOUBLE_PI;
     for (int i=0;i<Rays;++i)
     {
-        const double Angle=Phase+(i+Pattern.FRandRange(-.41f,.41f))*2*UE_DOUBLE_PI/Rays;
+        const double Angle=Phase+(i+Pattern.FRandRange(-.41f,.41f)*WebSettings.AngleJitter)*2*UE_DOUBLE_PI/Rays;
         Directions[i]=FVector2D(FMath::Cos(Angle),FMath::Sin(Angle));
         RayWeight[i]=Pattern.FRandRange(.05f,.56f)+(i%3==0?.48f:0.f);
         Inner[i]=Origin;
@@ -112,10 +117,11 @@ void FSheet::Generate(FVector2D Origin, int32 Seed)
     };
     // Coherent undulations shift several neighbouring arc segments together.
     // Jitter stays smaller than half a ring interval to keep each wedge convex.
-    for (double Radius=1.65; ; Radius+=FMath::Min(18.0,1.9+Radius*.169))
+    for (double Radius=1.65; ; Radius+=WebSettings.RingSpacing*FMath::Min(18.0,1.9+Radius*.169))
     {
         const double Ripple=Pattern.FRand()*2*UE_DOUBLE_PI;
-        const double Amplitude=FMath::Min(4.4,Radius*.081+.19);
+        const double Amplitude=FMath::Min(4.4,Radius*.081+.19)
+            *FMath::Min(WebSettings.RingJitter,1.35f*WebSettings.RingSpacing);
         for (int i=0;i<Rays;++i)
         {
             const double Wave=FMath::Sin(i*6*UE_DOUBLE_PI/Rays+Ripple);
@@ -140,7 +146,7 @@ void FSheet::Generate(FVector2D Origin, int32 Seed)
                 AddCell({B,C,D},i,B,D);
             }
         }
-        if (Radius>2.2*HalfSize.Size()+5) break;
+        if (Radius>(Rays<16?2.45:2.2)*HalfSize.Size()+5) break;
         for (int i=0;i<Rays;++i) Inner[i]=Outer[i];
     }
     AttachedCount=Cells.Num();
@@ -266,7 +272,15 @@ void FSheet::ReleaseUnsupported(TArray<int32>& Detached)
     double Area=0;
     for (int32 Id:Queue) Area+=Cells[Id].Area;
     RemainingFraction=FMath::Clamp(Area/(4.*HalfSize.X*HalfSize.Y),0.,1.);
-    if (SupportFraction<.08 || RemainingFraction<.14)
+    // A remote approximation cannot remove the whole pane before the host does.
+    if (bPreservePane && Queue.IsEmpty())
+    {
+        RemainingFraction=0;
+        for (const auto& Cell:Cells)
+            if (Cell.bAttached) RemainingFraction+=Cell.Area/(4.*HalfSize.X*HalfSize.Y);
+        return;
+    }
+    if (!bPreservePane && (SupportFraction<WebSettings.MinSupport || RemainingFraction<WebSettings.MinArea))
     {
         // The last rim sheds as actual debris, including formerly anchored cells.
         for (FBond& E:Bonds) if (E.bFrame) E.Strength=0;
@@ -282,7 +296,7 @@ void FSheet::ReleaseUnsupported(TArray<int32>& Detached)
         }
 }
 
-TArray<TArray<int32>> FSheet::GroupDebris(const TArray<int32>& Detached) const
+TArray<TArray<int32>> FSheet::GroupDebris(const TArray<int32>& Detached,const FMPGlassShardSettings& Settings) const
 {
     TArray<TArray<int32>> Groups;
     TBitArray<> Loose(false,Cells.Num());
@@ -296,7 +310,7 @@ TArray<TArray<int32>> FSheet::GroupDebris(const TArray<int32>& Detached) const
         // Keep large unsupported islands in manageable chunks. Near the bullet,
         // the severed bonds naturally produce individual splinters.
         double Area=Cells[Root].Area;
-        for (int i=0;i<Group.Num() && Group.Num()<8;++i)
+        for (int i=0;i<Group.Num() && Group.Num()<Settings.MaxCells;++i)
         {
             const int32 Id=Group[i];
             for (int32 Edge:Cells[Id].Edges)
@@ -306,12 +320,12 @@ TArray<TArray<int32>> FSheet::GroupDebris(const TArray<int32>& Detached) const
                 if (E.Strength<=0 || Other==INDEX_NONE || !Loose[Other]) continue;
                 if (E.Line==EFractureLine::Ray && E.RayWeight>.43f) continue;
                 if (E.Line==EFractureLine::Split && E.Variation>.23f) continue;
-                if (Area+Cells[Other].Area>420 ||
-                    FVector2D::DistSquared(Cells[Root].Center,Cells[Other].Center)>29.*29.) continue;
+                if (Area+Cells[Other].Area>Settings.MaxArea ||
+                    FVector2D::DistSquared(Cells[Root].Center,Cells[Other].Center)>FMath::Square(Settings.GroupRadius)) continue;
                 Group.Add(Other);
                 Area+=Cells[Other].Area;
                 Loose[Other]=false;
-                if (Group.Num()>=8) break;
+                if (Group.Num()>=Settings.MaxCells) break;
             }
         }
     }

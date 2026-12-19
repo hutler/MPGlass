@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
-  "Version": 11,
-  "VersionName": "0.11.0",
+  "Version": 12,
+  "VersionName": "0.12.0",
   "FriendlyName": "MPGlass",
-  "Description": "Planar glass fracture, support and ballistic debris.",
+  "Description": "Procedural glass fracture with configurable crack and shard profiles, progressive collapse and optional listen server replication.",
   "Category": "Gameplay",
   "CanContainContent": true,
   "Modules": [{"Name":"MPGlass","Type":"Runtime","LoadingPhase":"PreDefault"}]
