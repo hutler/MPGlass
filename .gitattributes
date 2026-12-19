@@ -1,6 +1,8 @@
 * text=auto
 *.uasset binary
 *.umap binary
+*.pdf binary
+*.png binary
 *.cpp text eol=lf
 *.h text eol=lf
 *.cs text eol=lf
