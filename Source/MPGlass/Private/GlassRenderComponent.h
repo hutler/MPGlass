@@ -22,6 +22,15 @@ struct FGlassStreams
     // extra CPU copy of the large crack network is needed for the group.
     TArray<FGlassPart> Parts;
     int32 PartVertices=0,PartIndices=0;
+    bool bRegional=false;
+    void AddRegion(const FGlassSnapshot& Part)
+    {
+        if (!Part || !Part->IndexCount()) return;
+        Parts.Add({Part,FVector3f::ZeroVector});
+        PartVertices+=Part->VertexCount();
+        PartIndices+=Part->IndexCount();
+        bRegional=true;
+    }
     TArray<FVector3f> V;
     TArray<FPackedNormal> Basis;
     TArray<FColor> C;
@@ -105,6 +114,11 @@ public:
     void SetSourceOnly(bool bValue);
     bool IsSourceOnly() const { return bSourceOnly; }
     const FBox& GetLocalBox() const { return LocalBox; }
+    // Game-thread identity check only. Last holds the old snapshot alive.
+    const FGlassStreams* SectionIdentity(int32 Slot) const
+    {
+        return Sections.IsValidIndex(Slot)?Sections[Slot].Get():nullptr;
+    }
     FGlassSnapshot Snapshot(int32 Slot) const
     {
         return Sections.IsValidIndex(Slot)?Sections[Slot]:FGlassSnapshot{};

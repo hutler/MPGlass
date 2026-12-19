@@ -311,6 +311,55 @@ bool FMPGlassWebTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMPGlassGridTest,"MPGlass.Sheet.TraceGrid",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FMPGlassGridTest::RunTest(const FString& Parameters)
+{
+    MPGlass::FSheet S;
+    FRandomStream Random(71);
+    for (int Seed=1;Seed<=4;++Seed)
+    {
+        S.Generate({0,0},Seed);
+        for (auto Hit : {FVector2D(0,0),FVector2D(-29,46),FVector2D(41,-65)})
+        {
+            TArray<int32> Gone;
+            S.Impact(Hit,1.f,Gone);
+            for (int i=0;i<1400;++i)
+            {
+                const auto P=i<300?S.Bonds[i%S.Bonds.Num()].A:
+                    FVector2D(Random.FRandRange(-60,60),Random.FRandRange(-110,110));
+                int Expected=INDEX_NONE;
+                if (FMath::Abs(P.X)<=60 && FMath::Abs(P.Y)<=110)
+                    Expected=S.Cells.IndexOfByPredicate([P](const auto& Cell){return Cell.bAttached && Cell.Contains(P);});
+                if (!TestEqual(TEXT("Grid preserves first attached hit"),S.FindCell(P),Expected)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMPGlassQueries,"MPGlass.Sheet.RepeatedQueries",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FMPGlassQueries::RunTest(const FString& Parameters)
+{
+    MPGlass::FSheet S;
+    S.Generate({0,0},47);
+    TArray<int32> Gone;
+    S.Impact({0,0},1.f,Gone);
+    FRandomStream Random(37);
+    TArray<FVector2D> Positions;
+    for (int I=0;I<8192;++I) Positions.Emplace(Random.FRandRange(-60,60),Random.FRandRange(-110,110));
+    const double Start=FPlatformTime::Seconds();
+    int64 Ref=0,Indexed=0;
+    for (const auto& P:Positions)
+        Ref+=S.Cells.IndexOfByPredicate([P](const auto& C){return C.bAttached && C.Contains(P);});
+    const double Mid=FPlatformTime::Seconds();
+    for (const auto& P:Positions) Indexed+=S.FindCell(P);
+    const double End=FPlatformTime::Seconds();
+    UE_LOG(LogTemp,Display,TEXT("MPGrid linear %.4f indexed %.4f"),1000*(Mid-Start),1000*(End-Mid));
+    return TestEqual(TEXT("Repeated queries"),Indexed,Ref);
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMPGlassBoundaryTest, "MPGlass.Sheet.BoundaryImpacts",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

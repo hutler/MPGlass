@@ -7,15 +7,17 @@ folder = Path(__file__).parent
 ed = u.MaterialEditingLibrary
 assets = u.EditorAssetLibrary
 
-for name in ("M_Flight", "M_FlightRim"):
+variant = globals().get("variant","Default")
+for base in (("M_Flight","M_FlightRim") if variant=="Default" else ("M_Flight",)):
+    name=base if variant=="Default" else base+"_"+variant
     mat = assets.load_asset("/MPGlass/"+name) if assets.does_asset_exist("/MPGlass/"+name) else None
     if not mat:
         mat = u.AssetToolsHelpers.get_asset_tools().create_asset(name, "/MPGlass", u.Material, u.MaterialFactoryNew())
     ed.delete_all_material_expressions(mat)
     mat.set_editor_property("two_sided", True)
     mat.set_editor_property("shading_model", u.MaterialShadingModel.MSM_UNLIT)
-    if name == "M_Flight":
-        runpy.run_path(str(folder/"MakeGlass.py"),init_globals={"flight_material":mat})
+    if base == "M_Flight":
+        runpy.run_path(str(folder/"MakeGlass.py"),init_globals={"flight_material":mat,"variant":variant})
     else:
         color = ed.create_material_expression(mat,u.MaterialExpressionVertexColor,-350,-120)
         assert ed.connect_material_property(color,"",u.MaterialProperty.MP_EMISSIVE_COLOR)

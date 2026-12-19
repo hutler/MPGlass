@@ -1,0 +1,7 @@
+{
+  "FileVersion":3, "Version":14, "VersionName":"0.14.0",
+  "FriendlyName":"MPGlass Niagara", "Category":"Gameplay", "CanContainContent":true,
+  "Description":"Optional shared GPU shard renderer for MPGlass.",
+  "Modules":[{"Name":"MPGlassNiagara","Type":"Runtime","LoadingPhase":"Default"}],
+  "Plugins":[{"Name":"MPGlass","Enabled":true},{"Name":"Niagara","Enabled":true}]
+}

@@ -2,6 +2,7 @@
 #include "MPGlassPane.h"
 #include "GlassRenderComponent.h"
 #include "Async/ParallelFor.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Engine/World.h"
 #include "Materials/MaterialInstanceDynamic.h"
 
@@ -48,26 +49,40 @@ struct FMerge
     {
         const bool bMoving=Slot==2 || Slot==3;
         bool bAppend=bMoving && Prefix.IsValid();
-        int32 Vertices=0,Indices=0;
+        int32 Vertices=0,Indices=0,Changed=0;
         bool bLast=true;
         for (int32 k=0;k<Input.Num();++k)
         {
             const auto& Now=Input[k].Data;
             const auto& Old=Previous[k];
+            Changed+=Now!=Old;
             if (Old && (!Now || Old->FlightId!=Now->FlightId || Now->V.Num()<Old->V.Num()))
                 bAppend=false;
             if (!Now) continue;
-            Vertices+=Now->V.Num();
+            Vertices+=Now->VertexCount();
             Indices+=Now->IndexCount();
             bLast&=Now->bLastFlightUpdate;
         }
         if (!Vertices) return;
         if (Slot<2)
         {
+            // The staging allocation for a large static upload is expensive.
+            // Use one compact discard if most members changed together.
+            static const bool ForceRanges=FParse::Param(FCommandLine::Get(),TEXT("GlassForceRanges"));
+            const bool Sparse=ForceRanges || Changed*2<=Input.Num();
             Out.PartVertices=Vertices;
             Out.PartIndices=Indices;
             for (const auto& In:Input)
-                if (In.Data) Out.Parts.Add({In.Data,In.Offset});
+            {
+                if (!In.Data) continue;
+                if (!In.Data->bRegional) Out.Parts.Add({In.Data,In.Offset});
+                else
+                {
+                    Out.bRegional=Sparse;
+                    for (const auto& Region:In.Data->Parts)
+                        Out.Parts.Add({Region.Source,In.Offset+Region.Translation});
+                }
+            }
             return;
         }
         Out.V.Reserve(Vertices);
@@ -154,8 +169,20 @@ struct FGlassGroup
     TWeakObjectPtr<UGlassRenderComponent> Mesh;
     TArray<FMember> Members;
     double Epoch=0;
-    bool bFlying=false;
+    bool bFlying=false,bFar=false;
+    TWeakObjectPtr<UMaterialInterface> Base;
 };
+
+namespace
+{
+bool CanWiden(const AMPGlassPane& Pane)
+{
+    static const bool Disable=FParse::Param(FCommandLine::Get(),TEXT("GlassNarrowHybrid"));
+    return !Disable && Pane.FragmentMode==EMPGlassEffect::Hybrid &&
+        Pane.DebrisMode==EMPGlassDebris::SparseFlight && Pane.HybridNativeFraction<=.5f &&
+        IMPGlassFragmentRenderer::Find() && (!Pane.GetImpactCount() || Pane.GetActiveFragmentMode()!=EMPGlassEffect::Native);
+}
+}
 
 struct FGlassRow
 {
@@ -163,7 +190,7 @@ struct FGlassRow
     TArray<int32,TInlineAllocator<16>> Tiers;
     TArray<TSharedPtr<FGlassGroup>> Groups;
     double NextCheck=0;
-    bool bAdaptive=false;
+    bool bAdaptive=false,bLightHybrid=false;
 };
 
 TArray<int32,TInlineAllocator<16>> MPGlass::Partition(TConstArrayView<int32> Tiers)
@@ -222,15 +249,17 @@ bool UGlassGroupSubsystem::Add(const TArray<AMPGlassPane*>& Panes,bool bAdaptive
         if (!IsValid(P) || !P->State || P->GetWorld()!=GetWorld() || P->IsHidden() || Seen.Contains(P) ||
             P->RenderSurface->IsSourceOnly() || !P->RenderSurface->IsVisible() ||
             !P->GetActorScale3D().Equals(FVector::OneVector) || !P->GetActorQuat().Equals(Origin.GetRotation()) ||
-            P->GlassMaterial!=Leader->GlassMaterial || P->EdgeMaterial!=Leader->EdgeMaterial)
+            P->FlightGlass!=Leader->FlightGlass || P->GlassMaterial!=Leader->GlassMaterial || P->EdgeMaterial!=Leader->EdgeMaterial)
             return false;
         Seen.Add(P);
     }
     auto& Row=*Rows.Add_GetRef(MakeShared<FGlassRow>());
     Row.bAdaptive=bAdaptive;
+    Row.bLightHybrid=bAdaptive;
     for (auto* P:Panes)
     {
         Row.Panes.Add(P);
+        Row.bLightHybrid=Row.bLightHybrid && CanWiden(*P);
         Row.Tiers.Add(bAdaptive?P->ChooseLOD():0);
     }
     Repartition(Row);
@@ -243,29 +272,40 @@ bool UGlassGroupSubsystem::Update(FGlassRow& Row,double Now)
 {
     for (const auto& Batch:Row.Groups)
     {
-        const auto* Mesh=Batch->Mesh.Get();
+        auto* Mesh=Batch->Mesh.Get();
+        bool Far=true;
         if (!Mesh) return false;
         for (const auto& Member:Batch->Members)
         {
             auto* P=Member.Pane.Get();
             if (!P || P->IsHidden() || !P->RenderSurface->IsVisible() ||
                 !P->GetActorTransform().Equals(Member.Pose) ||
-                P->GlassMaterial!=Mesh->GetMaterial(0) || P->EdgeMaterial!=Mesh->GetMaterial(1))
+                P->GlassMaterial!=Batch->Base.Get() || P->EdgeMaterial!=Mesh->GetMaterial(1))
                 return false;
+            if (P->GetClass()==AMPGlassPane::StaticClass()) P->AdvanceLandings(Now);
+            Far&=P->bUsingFar;
+        }
+        if (Far!=Batch->bFar)
+        {
+            Batch->bFar=Far;
+            Batch->Members[0].Pane->SetOpticalPair(Mesh,Far,true);
         }
     }
     if (Row.bAdaptive && Now>=Row.NextCheck)
     {
         Row.NextCheck=Now+.125;
-        bool bChanged=false;
+        bool bChanged=false,Light=true;
         for (int32 i=0;i<Row.Panes.Num();++i)
         {
             auto* P=Row.Panes[i].Get();
+            Light=Light && CanWiden(*P);
             // An intact pane has no fracture timer. Retain its own hysteresis.
             const int32 LOD=P->GetImpactCount()?P->GetGlassLOD():P->EstimateLOD(Row.Tiers[i]);
             bChanged|=Row.Tiers[i]!=LOD;
             Row.Tiers[i]=LOD;
         }
+        bChanged|=Light!=Row.bLightHybrid;
+        Row.bLightHybrid=Light;
         if (bChanged) Repartition(Row);
     }
     return true;
@@ -274,7 +314,15 @@ bool UGlassGroupSubsystem::Update(FGlassRow& Row,double Now)
 void UGlassGroupSubsystem::Repartition(FGlassRow& Row)
 {
     TArray<int32,TInlineAllocator<16>> Widths;
-    if (Row.bAdaptive) Widths=MPGlass::Partition(Row.Tiers);
+    if (Row.bAdaptive)
+    {
+        // Only widen the medium tier. Keep the actual hysteresis, damage,
+        // native share and near-camera cap independent of the proxy width.
+        auto Layout=Row.Tiers;
+        if (Row.bLightHybrid)
+            for (auto& Tier:Layout) if (Tier==1) Tier=2;
+        Widths=MPGlass::Partition(Layout);
+    }
     else Widths.Add(Row.Panes.Num());
     TArray<TSharedPtr<FGlassGroup>> Next;
     int32 Start=0;
@@ -313,9 +361,13 @@ TSharedPtr<FGlassGroup> UGlassGroupSubsystem::Create(FGlassRow& Row,int32 First,
     Mesh->SetCustomPrimitiveDataVector4(1,FVector4(Q.X,Q.Y,Q.Z,Q.W));
     Mesh->SetCustomPrimitiveDataFloat(5,float(Q.W));
     Group.Mesh=Mesh;
+    Group.Base=Leader->GlassMaterial;
+    static uint32 Phase=0;
+    const int32 Slot=int32(Phase++%8);
     for (int32 i=First;i<First+Count;++i)
     {
         auto* P=Row.Panes[i].Get();
+        P->GroupPhase=Slot;
         P->RenderGroupSize=Count;
         auto& M=Group.Members.AddDefaulted_GetRef();
         M.Pane=P;
@@ -334,7 +386,11 @@ void UGlassGroupSubsystem::Release(FGlassGroup& Group)
     for (auto& Member:Group.Members)
         if (auto* P=Member.Pane.Get())
         {
+            P->GroupPhase=INDEX_NONE;
             P->RenderGroupSize=0;
+            // Keep outstanding batches alive when the row breaks up mid-flight.
+            if (P->GetFlyingBatchCount() && P->GetClass()==AMPGlassPane::StaticClass())
+                P->SetActorTickEnabled(true);
             for (auto* Part:{P->RenderSurface.Get(),P->FlightMesh.Get(),P->Ground.Get()})
                 if (IsValid(Part)) Part->SetSourceOnly(false);
         }
@@ -350,6 +406,7 @@ void UGlassGroupSubsystem::Deinitialize()
 void UGlassGroupSubsystem::Flush(UWorld* World,ELevelTick TickType,float Delta)
 {
     if (World!=GetWorld() || Rows.IsEmpty()) return;
+    TRACE_CPUPROFILER_EVENT_SCOPE(MPGlass_FlushGroups);
     TArray<FGlassGroup*,TInlineAllocator<32>> Groups;
     for (int32 i=Rows.Num()-1;i>=0;--i)
     {
@@ -386,7 +443,7 @@ void UGlassGroupSubsystem::Flush(UWorld* World,ELevelTick TickType,float Delta)
             for (auto* Part:{P->RenderSurface.Get(),P->FlightMesh.Get(),P->Ground.Get()})
             {
                 for (int32 j=0;j<2;++j,++Slot)
-                    if ((Part?Part->Snapshot(j):FGlassSnapshot{})!=Member.Last[Slot]) Dirty|=1u<<Slot;
+                    if ((Part?Part->SectionIdentity(j):nullptr)!=Member.Last[Slot].Get()) Dirty|=1u<<Slot;
             }
         }
         if (!Dirty) continue;

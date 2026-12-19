@@ -14,3 +14,8 @@ __pycache__/
 Thumbs.db
 /.beads/
 /.dolt/
+
+/Extras/MPGlassNiagara/Binaries/
+/Extras/MPGlassNiagara/Intermediate/
+/Extras/MPGlassNiagara/Saved/
+/Extras/MPGlassNiagara/DerivedDataCache/

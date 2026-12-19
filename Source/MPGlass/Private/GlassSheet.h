@@ -53,6 +53,11 @@ struct FSheet
     // Each group moves as one piece. Broken bonds never join two cells.
     TArray<TArray<int32>> GroupDebris(const TArray<int32>& Detached,const FMPGlassShardSettings& Settings={}) const;
 private:
+    // Build on demand for panes traced repeatedly. Cuts only shrink an existing
+    // polygon and append new IDs, so old bin membership remains conservative.
+    static constexpr int32 GridSide=12;
+    mutable int32 Queries=0,Indexed=0;
+    mutable TArray<TArray<int32>> Grid;
     int32 PatternSeed = 0;
     void CutWeb(FVector2D P, float Power);
     void SplitEdge(int32 Edge, FVector2D Point);

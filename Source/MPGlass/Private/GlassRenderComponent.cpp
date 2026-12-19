@@ -30,6 +30,130 @@ class FGlassBuffers
     ERHIFeatureLevel::Type FeatureLevel;
     uint32 TangentOffset=0,ColorOffset=0,UVOffset=0,Bytes=0;
 public:
+    // Each entry refers to immutable vertex data, never a mutable pane or a raw
+    // address that could have been reused after a reset.
+    struct FSpan
+    {
+        TWeakPtr<const FGlassStreams> Source;
+        FVector3f Translation;
+        uint32 Start,FirstIndex;
+    };
+    TArray<FSpan> Spans;
+    bool bPersistent=false;
+    static bool Regional(const FGlassStreams& S)
+    {
+        static const bool Enabled=!FParse::Param(FCommandLine::Get(),TEXT("GlassCompact"));
+        return Enabled && S.bRegional && RHIGetInterfaceType()==ERHIInterfaceType::D3D12;
+    }
+
+    uint64 UploadRegions(FRHICommandListBase& Cmd,const FGlassStreams& Source,bool NewVB,bool NewIB)
+    {
+        // Preserve the material's primitive order. Reserve only vertex space,
+        // never pad the index stream with invisible triangles. A growing run
+        // can consume spare space before the next unchanged region.
+        const uint32 Limit=IndexStride==2 ? FMath::Min(Capacity,65536u):Capacity;
+        uint32 Slack=Limit-Source.PartVertices;
+        TArray<FSpan> Next;
+        Next.Reserve(Source.Parts.Num());
+        TArray<FIntPoint,TInlineAllocator<8>> Runs;
+        uint32 V=0,I=0,First=Source.PartIndices,Last=0;
+        bool Dirty=false;
+        for (int32 K=0;K<Source.Parts.Num();++K)
+        {
+            const auto& Part=Source.Parts[K];
+            const auto& S=*Part.Source;
+            const auto* Old=Spans.IsValidIndex(K)?&Spans[K]:nullptr;
+            const bool Same=Old && Old->Source.Pin()==Part.Source && Old->Translation==Part.Translation
+                && Old->Start>=V && Old->Start-V<=Slack;
+            if (Same)
+            {
+                Slack-=Old->Start-V;
+                V=Old->Start;
+            }
+            const bool Update=NewVB || !Same;
+            if (Update)
+            {
+                if (!Dirty) Runs.Emplace(K,K);
+                Runs.Last().Y=K;
+            }
+            Dirty=Update;
+            if (NewIB || !Same || Old->FirstIndex!=I)
+            {
+                First=FMath::Min(First,I);
+                Last=I+S.IndexCount();
+            }
+            Next.Add({Part.Source,Part.Translation,V,I});
+            V+=S.V.Num();
+            I+=S.IndexCount();
+            if (Spans.IsEmpty() && K+1<Source.Parts.Num())
+            {
+                const uint32 Gap=FMath::Min(Slack,uint32(S.V.Num()/8));
+                Slack-=Gap;
+                V+=Gap;
+            }
+        }
+        check(V<=Limit && I==uint32(Source.PartIndices));
+        uint64 BytesSent=0;
+        // Bound the number of GPU copies on a highly fragmented update.
+        if (Runs.Num()>3)
+        {
+            Runs[0].Y=Runs.Last().Y;
+            Runs.SetNum(1,EAllowShrinking::No);
+        }
+        for (const auto& Run:Runs)
+        {
+            const uint32 Start=Next[Run.X].Start;
+            const uint32 Num=Next[Run.Y].Start+Source.Parts[Run.Y].Source->V.Num()-Start;
+            auto Copy=[&](uint32 Base,uint32 Size,auto Fill)
+            {
+                auto* Dst=static_cast<uint8*>(Cmd.LockBuffer(Vertices.VertexBufferRHI,Base+Start*Size,Num*Size,RLM_WriteOnly));
+                for (int32 K=Run.X;K<=Run.Y;++K)
+                    Fill(Dst+(Next[K].Start-Start)*Size,Source.Parts[K]);
+                Cmd.UnlockBuffer(Vertices.VertexBufferRHI);
+                BytesSent+=Num*Size;
+            };
+            Copy(0,12,[](uint8* Dst,const FGlassPart& P){
+                const auto& PositionsIn=P.Source->V;
+                auto* Out=reinterpret_cast<FVector3f*>(Dst);
+                for (int32 J=0;J<PositionsIn.Num();++J) Out[J]=PositionsIn[J]+P.Translation;
+            });
+            Copy(TangentOffset,8,[](uint8* Dst,const FGlassPart& P){ FMemory::Memcpy(Dst,P.Source->Basis.GetData(),8*P.Source->V.Num()); });
+            Copy(ColorOffset,4,[](uint8* Dst,const FGlassPart& P){ FMemory::Memcpy(Dst,P.Source->C.GetData(),4*P.Source->V.Num()); });
+        }
+        if (NewVB)
+        {
+            FMemory::Memzero(Cmd.LockBuffer(Vertices.VertexBufferRHI,UVOffset,Capacity*4,RLM_WriteOnly),Capacity*4);
+            Cmd.UnlockBuffer(Vertices.VertexBufferRHI);
+            BytesSent+=Capacity*4;
+        }
+        if (Last>First)
+        {
+            const uint32 Size=(Last-First)*IndexStride;
+            auto* Data=Cmd.LockBuffer(Indices.IndexBufferRHI,First*IndexStride,Size,RLM_WriteOnly);
+            auto Pack=[&](auto* Out)
+            {
+                for (int32 K=0;K<Next.Num();++K)
+                {
+                    if (Next[K].FirstIndex<First || Next[K].FirstIndex>=Last) continue;
+                    const auto& S=*Source.Parts[K].Source;
+                    for (int32 Id:S.I) *Out++=Next[K].Start+Id;
+                    for (uint16 Id:S.ShortIndices) *Out++=Next[K].Start+Id;
+                }
+            };
+            if (IndexStride==2) Pack(static_cast<uint16*>(Data));
+            else Pack(static_cast<uint32*>(Data));
+            Cmd.UnlockBuffer(Indices.IndexBufferRHI);
+            BytesSent+=Size;
+        }
+        Spans=MoveTemp(Next);
+        VertexCount=V;
+        Layout={0,I,0};
+        FlightId=0;
+        TriangleCount=I/3;
+        DistantTriangles=0;
+        return BytesSent;
+    }
+
     uint64 FlightId=0;
     FGlassIndexLayout Layout;
     FIndexBuffer Indices;
@@ -62,7 +186,7 @@ public:
     // D3D12 puts BUF_Dynamic in an upload heap. Keep frequently edited pane
     // sections there. Flight geometry is read every frame but written only
     // once per impact, so let the RHI stage those writes into GPU-local memory.
-    EBufferUsageFlags Usage() const { return TexCoords==4?BUF_Static:BUF_Dynamic; }
+    EBufferUsageFlags Usage() const { return TexCoords==4 || bPersistent ? BUF_Static:BUF_Dynamic; }
     uint64 ReservedBytes() const { return uint64(Bytes)+uint64(IndexCapacity)*IndexStride; }
 
     bool Fits(ERHIFeatureLevel::Type Level,const FGlassStreams& Source) const
@@ -136,9 +260,23 @@ public:
         // A burst can grow faster than the old 20% policy. Reserve slack
         // only on allocation, never after the final pane collapse.
         const uint32 Channels=Source.UV.IsEmpty()?1:4;
-        if (Count>Capacity || TexCoords!=Channels)
-            Allocate(Cmd,bReserve?Count+3*Count/4:Count,Channels);
-        if (IndexCapacity<N || IndexStride!=Stride)
+        const bool UseRegions=Regional(Source);
+        if (bPersistent!=UseRegions)
+        {
+            ReleaseVertices();
+            Indices.ReleaseResource();
+            Capacity=IndexCapacity=0;
+            Spans.Reset();
+            bPersistent=UseRegions;
+        }
+        const bool NewVB=Count>Capacity || TexCoords!=Channels;
+        const bool NewIB=IndexCapacity<N || IndexStride!=Stride;
+        if (NewVB)
+        {
+            Spans.Reset();
+            Allocate(Cmd,bReserve?Count+3*Count/4:(UseRegions?Count+Count/8:Count),Channels);
+        }
+        if (NewIB)
         {
             Indices.ReleaseResource();
             // A stride change can occur in either direction as cracks grow
@@ -151,6 +289,7 @@ public:
             Indices.IndexBufferRHI=Cmd.CreateBuffer(Desc);
             Indices.InitResource(Cmd);
         }
+        if (UseRegions) return UploadRegions(Cmd,Source,NewVB || Spans.IsEmpty(),NewIB);
         if (Source.PartVertices)
         {
             check(TexCoords==1 && !Source.FlightId);
@@ -161,7 +300,14 @@ public:
             {
                 const auto& S=*Part.Source;
                 const int32 Size=S.V.Num();
-                for (int32 i=0;i<Size;++i) PositionsOut[Start+i]=S.V[i]+Part.Translation;
+                if (Part.Translation.IsZero()) FMemory::Memcpy(PositionsOut+Start,S.V.GetData(),Size*sizeof(FVector3f));
+                else
+                {
+                    const FVector3f Offset=Part.Translation;
+                    auto* RESTRICT Dst=PositionsOut+Start;
+                    const auto* RESTRICT Src=S.V.GetData();
+                    for (int32 i=0;i<Size;++i) Dst[i]=Src[i]+Offset;
+                }
                 FMemory::Memcpy(Base+TangentOffset+Start*8,S.Basis.GetData(),Size*8);
                 FMemory::Memcpy(Base+ColorOffset+Start*4,S.C.GetData(),Size*4);
                 Start+=Size;
@@ -177,7 +323,13 @@ public:
                 {
                     const auto& S=*Part.Source;
                     if (S.ShortIndices.Num())
-                        for (uint16 Id:S.ShortIndices) *Dst++=Offset+Id;
+                    {
+                        const int32 Size=S.ShortIndices.Num();
+                        const uint16* RESTRICT Src=S.ShortIndices.GetData();
+                        if (!Offset && sizeof(*Dst)==2) FMemory::Memcpy(Dst,Src,Size*2);
+                        else for (int32 i=0;i<Size;++i) Dst[i]=Offset+Src[i];
+                        Dst+=Size;
+                    }
                     else
                         for (int32 Id:S.I) *Dst++=Offset+Id;
                     Offset+=S.V.Num();
@@ -294,7 +446,7 @@ public:
     FLease Acquire(ERHIFeatureLevel::Type Level,const FGlassStreams& Source,FLease Growing={})
     {
         FScopeLock Guard(&Mutex);
-        const bool bStatic=!Source.UV.IsEmpty();
+        const bool bStatic=!Source.UV.IsEmpty() || FGlassBuffers::Regional(Source);
         const uint32 First=Bucket(Source.VertexCount(),bStatic);
         const uint32 Last=First+(Growing?2u:0u);
         // A growing flight can consume a retired buffer in the next size
@@ -313,6 +465,7 @@ public:
                 }
                 auto Result=MoveTemp((*Bin)[i]);
                 Result->FlightId=0;
+                Result->Spans.Reset();
                 Bin->RemoveAtSwap(i);
                 Idle[bStatic]-=Result->ReservedBytes();
                 Live+=Result->ReservedBytes();
@@ -342,7 +495,8 @@ class FGlassSceneProxy final : public FPrimitiveSceneProxy
     bool bReady=false;
 #if !UE_BUILD_SHIPPING
     uint32 Uploads=0,Growths=0,Partial=0,FlightUpdates=0;
-    uint64 FlightWritten=0,FlightPayload=0;
+    uint64 FlightWritten=0,FlightPayload=0,SheetWritten=0,SheetPayload=0;
+    uint32 SheetPartial=0,SheetUpdates=0;
 #endif
 
     void Replace(FRHICommandListBase& Cmd,int32 Slot,const FGlassSnapshot& Data)
@@ -363,6 +517,14 @@ class FGlassSceneProxy final : public FPrimitiveSceneProxy
         GlassPool.Resize(Before,Section->ReservedBytes());
 #if !UE_BUILD_SHIPPING
         ++Uploads;
+        if (Slot<2 && !Data->FlightId)
+        {
+            const uint64 Payload=uint64(Data->VertexCount())*28+uint64(Data->IndexCount())*Data->Stride();
+            SheetWritten+=Written;
+            SheetPayload+=Payload;
+            SheetPartial+=Written<Payload;
+            ++SheetUpdates;
+        }
         if (Data->FlightId)
         {
             const uint64 Payload=uint64(Data->V.Num())*40+uint64(Data->IndexCount())*(Data->ShortIndices.IsEmpty()?4:2);
@@ -380,6 +542,10 @@ public:
         : FPrimitiveSceneProxy(Mesh),Relevance(Mesh->GetMaterialRelevance(GetScene().GetShaderPlatform())),
           Initial(Source),bFlight(bMoving),bCluster(Mesh->IsCluster())
     {
+        // Local vertex factories use the scene primitive ID on GPUScene RHIs.
+        // On the remaining platforms the proxy owns the persistent uniform.
+        EnableGPUSceneSupportFlags();
+        bSinglePassGDME=true; // No per-family state, only per-view bevel selection.
         for (int i=0;i<Mesh->GetNumMaterials();++i)
         {
             auto* Material=Mesh->GetMaterial(i);
@@ -417,6 +583,9 @@ public:
             }
             UE_LOG(LogTemp,Display,TEXT("MPBuffers uploads %u reused %u reserved %llu static %llu"),
                 Uploads,Uploads-Growths,Reserved,StaticBytes);
+            if (SheetPayload)
+                UE_LOG(LogTemp,Display,TEXT("MPSurface written %llu payload %llu partial %u total %u"),
+                    SheetWritten,SheetPayload,SheetPartial,SheetUpdates);
             if (FlightPayload)
                 UE_LOG(LogTemp,Display,TEXT("MPFlight written %llu payload %llu partial %u total %u"),
                     FlightWritten,FlightPayload,Partial,FlightUpdates);
@@ -457,35 +626,29 @@ public:
     virtual void GetDynamicMeshElements(const TArray<const FSceneView*>& Views,const FSceneViewFamily& Family,
         uint32 VisibilityMap,FMeshElementCollector& Collector) const override
     {
-        FDynamicPrimitiveUniformBuffer* Uniform=nullptr;
         for (int i=0;i<Slots.Num();++i)
         {
             const auto* Section=Slots[i].Get();
             if (!Section || !Section->TriangleCount) continue;
-            if (!Uniform)
+            const auto* Material=Materials[bCluster?(i%4):((bFlight?2:0)+(i&1))];
+            const float Limit=Section->DistantTriangles && Section->DistantTriangles!=Section->TriangleCount
+                ? CVarGlassBevelDistance.GetValueOnAnyThread():0.f;
+            for (uint32 Mask=VisibilityMap;Mask;Mask&=Mask-1)
             {
-                Uniform=&Collector.AllocateOneFrameResource<FDynamicPrimitiveUniformBuffer>();
-                FPrimitiveUniformShaderParametersBuilder Params;
-                BuildUniformShaderParameters(Params);
-                Uniform->Set(Collector.GetRHICommandList(),Params);
-            }
-            for (int View=0;View<Views.Num();++View)
-            {
-                if (!(VisibilityMap&(1u<<View))) continue;
+                const int32 View=FPlatformMath::CountTrailingZeros(Mask);
                 auto& Batch=Collector.AllocateMesh();
                 Batch.VertexFactory=&Section->Factory;
-                Batch.MaterialRenderProxy=Materials[bCluster?(i%4):((bFlight?2:0)+(i&1))];
+                Batch.MaterialRenderProxy=Material;
                 Batch.ReverseCulling=IsLocalToWorldDeterminantNegative();
                 Batch.Type=PT_TriangleList;
                 Batch.DepthPriorityGroup=SDPG_World;
                 Batch.CastShadow=false;
                 auto& Element=Batch.Elements[0];
-                Element.PrimitiveUniformBufferResource=&Uniform->UniformBuffer;
+                Element.PrimitiveUniformBuffer=GetUniformBuffer();
                 Element.IndexBuffer=&Section->Indices;
                 Element.MinVertexIndex=0;
                 Element.MaxVertexIndex=Section->VertexCount-1;
-                const float Limit=CVarGlassBevelDistance.GetValueOnAnyThread();
-                const bool bReduced=Limit>0 && Section->DistantTriangles &&
+                const bool bReduced=Limit>0 &&
                     FVector::DistSquared(Views[View]->ViewMatrices.GetViewOrigin(),GetBounds().Origin)>FMath::Square(Limit);
                 Element.FirstIndex=bReduced?Section->Layout.Split:Section->Layout.First();
                 Element.NumPrimitives=bReduced?Section->DistantTriangles:Section->TriangleCount;

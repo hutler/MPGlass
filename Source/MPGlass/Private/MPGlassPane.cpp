@@ -1,9 +1,13 @@
 #include "MPGlassPane.h"
 #include "Net/UnrealNetwork.h"
 #include "Async/ParallelFor.h"
+#include "Async/Async.h"
+#include "Tasks/Task.h"
 #include "GlassSheet.h"
 #include "GameFramework/PlayerController.h"
 #include "Engine/World.h"
+#include "Engine/Engine.h"
+#include "EngineUtils.h"
 #include "Camera/PlayerCameraManager.h"
 #include "TimerManager.h"
 #include "HAL/IConsoleManager.h"
@@ -173,7 +177,7 @@ struct FShard
     TArray<int32> Cells;
     FVector2D Pivot=FVector2D::ZeroVector;
     FVector Center, Velocity;
-    double Delay=0;
+    double Delay=0,Area=0;
 };
 
 constexpr int Columns=3, Rows=4, RegionCount=Columns*Rows;
@@ -183,7 +187,7 @@ struct FRegion
     // Stable IDs plus their last geometry edit. Signed edge values also encode
     // transitions between an interior seam and the rim of a hole.
     TArray<FIntPoint> Faces, Lines;
-    FGlassMeshBatch Surface,Cracks,Fine;
+    FGlassSnapshot FaceData,LineData,FineData;
 };
 
 struct FFlightBatch : FGlassMeshBatch
@@ -215,6 +219,7 @@ struct FMPGlassState
     TArray<int32> ShardForCell;
     FRegion Cached[RegionCount];
     TArray<double> LandTimes;
+    double NextLanding=DBL_MAX;
     int32 LOD=INDEX_NONE,Settled=0,LODCredit=0;
     double Launch=0.;
     uint64 FlightId=0;
@@ -226,9 +231,13 @@ struct FMPGlassState
     TArray<FVector3f> FloorPoints;
     TArray<int32> FloorEnds;
     FBox GroundBounds{ForceInit};
-    int32 PieceCount=0,Retained=0,FinalCells=0;
+    int32 PieceCount=0,Retained=0,FinalCells=0,NiagaraCount=0;
+    int32 BlastHits=0;
+    EMPGlassEffect LastMode=EMPGlassEffect::Native;
     int32 CullRemainder=0;
     int32 UpdatedRegions=0;
+    uint64 SurfaceRevision=0;
+    UE::Tasks::FTask SurfaceTask;
 };
 
 AMPGlassPane::AMPGlassPane()
@@ -245,6 +254,27 @@ AMPGlassPane::AMPGlassPane()
     static ConstructorHelpers::FObjectFinder<UMaterialInterface> Edge(TEXT("/MPGlass/M_FlightRim.M_FlightRim"));
     FlightGlass=Flight.Object;
     FlightRim=Edge.Object;
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Sky(TEXT("/MPGlass/M_Pane_Sky"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> SkyFlight(TEXT("/MPGlass/M_Flight_Sky"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Probe(TEXT("/MPGlass/M_Pane_Probe"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> ProbeFlight(TEXT("/MPGlass/M_Flight_Probe"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Far(TEXT("/MPGlass/M_Pane_Far"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> FarFlight(TEXT("/MPGlass/M_Flight_Far"));
+    OpticsMaterials={Pane.Object,Flight.Object,Sky.Object,SkyFlight.Object,Probe.Object,ProbeFlight.Object,Far.Object,FarFlight.Object};
+}
+
+bool AMPGlassPane::SetGlassOptics(EMPGlassOptics Variant)
+{
+    const int32 Slot=int32(Variant)*2;
+    if (RenderSurface->IsSourceOnly() || !OpticsMaterials.IsValidIndex(Slot+1) ||
+        !OpticsMaterials[Slot] || !OpticsMaterials[Slot+1] || GetFlyingBatchCount()) return false;
+    bUsingFar=false;
+    GlassMaterial=OpticsMaterials[Slot];
+    FlightGlass=OpticsMaterials[Slot+1];
+    FlightInstance=nullptr;
+    RenderSurface->SetMaterial(0,GlassMaterial);
+    if (IsValid(Ground)) Ground->SetMaterial(0,GlassMaterial);
+    return true;
 }
 
 void AMPGlassPane::PostLoad()
@@ -311,20 +341,32 @@ FMPGlassShardSettings AMPGlassPane::GetShardSettings() const
 void AMPGlassPane::BeginPlay()
 {
     Super::BeginPlay();
-    bNetReady=true;
+    PreloadGlassEffects();
     if (IsGlassReplica())
     {
         ResetLocal();
+        bNetReady=true;
         OnRep_Glass();
     }
-    else ResetGlass();
+    else
+    {
+        bNetReady=true;
+        bStartingGlass=true;
+        ResetGlass();
+        bStartingGlass=false;
+    }
 }
 
 void AMPGlassPane::ResetGlass()
 {
     if (bNetReady && IsGlassReplica()) return;
     ResetLocal();
-    if (!bNetReady || !GetIsReplicated() || !HasAuthority()) return;
+    if (!bNetReady) return;
+    if (!GetIsReplicated() || !HasAuthority())
+    {
+        if (!bStartingGlass) DispatchReset();
+        return;
+    }
     FlushNetDormancy();
     if (++NetSetup.Generation==0) ++NetSetup.Generation;
     NetSetup.Size=State->Sheet.HalfSize*2.;
@@ -333,6 +375,7 @@ void AMPGlassPane::ResetGlass()
     NetHit=FMPGlassNetHit{};
     NetHit.Generation=NetSetup.Generation;
     ForceNetUpdate();
+    if (!bStartingGlass) DispatchReset();
 }
 
 void AMPGlassPane::NotifyNetHit(FVector Hit,FVector Direction,float Energy)
@@ -368,9 +411,17 @@ void AMPGlassPane::OnRep_Glass()
         State->Sheet.WebSettings.Sanitize();
         AppliedGeneration=NetHit.Generation;
         AppliedCount=0;
+        if (!bInitial) DispatchReset();
     }
     if (NetHit.Count<=AppliedCount) return;
     AppliedCount=NetHit.Count;
+    if (NetHit.BlastBurst)
+    {
+        AMPGlassPane* Self=this;
+        BlastInternal(MakeArrayView(&Self,1),FVector::ZeroVector,NetHit.Energy/85.f,
+            NetHit.BlastBurst-1,128,&NetHit,bInitial);
+        return;
+    }
     const auto H=State->Sheet.HalfSize;
     const auto Unpack=[](uint16 N,double Extent)
     {
@@ -385,6 +436,7 @@ void AMPGlassPane::OnRep_Glass()
 
 void AMPGlassPane::ResetLocal()
 {
+    ClearGlassEffects();
     if (ViewTimer.IsValid() && GetWorld()) GetWorldTimerManager().ClearTimer(ViewTimer);
     SetActorTickEnabled(false);
     State=MakeShared<FMPGlassState>();
@@ -402,7 +454,9 @@ void AMPGlassPane::ResetLocal()
         Ground->ClearSections();
         Ground->Commit(FBox(ForceInit),false);
     }
+    bUsingFar=false;
     RenderSurface->ClearSections();
+    if (bFarOptics) FlightInstance=nullptr;
     if (FlightInstance && GlassMaterial)
         CastChecked<UMaterialInstanceDynamic>(FlightInstance)->CopyMaterialUniformParameters(GlassMaterial);
     RenderSurface->SetMaterial(0,GlassMaterial);
@@ -415,6 +469,7 @@ void AMPGlassPane::ResetLocal()
     Intact.Seal();
     RenderSurface->SetSection(0,MoveTemp(Intact));
     RenderSurface->Commit(State->SurfaceBounds,false);
+    if (bFarOptics && HasActorBegunPlay()) ScheduleView();
 }
 
 double AMPGlassPane::FlightStart() const { return State ? State->Launch : 0.; }
@@ -454,6 +509,9 @@ int32 AMPGlassPane::GetDetachedCount() const
     return State->FinalCells ? State->FinalCells : State->Sheet.Cells.Num()-State->Sheet.AttachedCount;
 }
 
+int32 AMPGlassPane::GetNiagaraShardCount() const { return State ? State->NiagaraCount:0; }
+EMPGlassEffect AMPGlassPane::GetActiveFragmentMode() const {return State && GetImpactCount()?State->LastMode:FragmentMode;}
+
 int32 AMPGlassPane::GetShardCount() const
 {
     return State ? State->PieceCount : 0;
@@ -472,7 +530,7 @@ int32 AMPGlassPane::GetLastUpdatedRegionCount() const
 int32 AMPGlassPane::GetImpactCount() const
 {
     if (bNetReady && IsGlassReplica()) return AppliedCount;
-    return State ? State->Sheet.Impacts.Num() : 0;
+    return State ? State->BlastHits+State->Sheet.Impacts.Num() : 0;
 }
 
 float AMPGlassPane::GetRemainingGlassFraction() const
@@ -482,7 +540,7 @@ float AMPGlassPane::GetRemainingGlassFraction() const
 
 bool AMPGlassPane::IsFullyShattered() const
 {
-    return State && (State->FinalCells || (!State->Sheet.Cells.IsEmpty() && State->Sheet.AttachedCount==0));
+    return State && (State->BlastHits || State->FinalCells || (!State->Sheet.Cells.IsEmpty() && State->Sheet.AttachedCount==0));
 }
 
 bool AMPGlassPane::TraceGlass(FVector Start,FVector End,FVector& HitPoint) const
@@ -514,12 +572,21 @@ struct FMPGlassWork
     float Energy,FloorWorldZ;
     int32 Seed;
     FColor Color;
+    EMPGlassEffect Mode=EMPGlassEffect::Native;
+    float NativeFraction=0;
+    float Area=0;
+    bool bCracked=false;
+    int32 Launched=0;
+    FVector LandingSum=FVector::ZeroVector;
+    double FallTime=0;
+    uint32 Serial=0;
+    TArray<FMPGlassFragment> Particles;
     bool bSparse=false;
     FMPGlassShardSettings Settings;
     bool bReplica=false,bFinish=false,bSilent=false;
     float ShardScale=1.f;
     int32 ExtraCullPercent=0;
-    bool bLODChange=false;
+    bool bLODChange=false,bDeferred=false;
     FFlightBatch Faces,Rims;
     FBox Travel{ForceInit},Rest{ForceInit};
     double LaunchOffset=0,LastLanding=0,GeometryMs=0,SurfaceMs=0;
@@ -528,6 +595,135 @@ struct FMPGlassWork
     void PrepareSheet();
     void PrepareFlight();
 };
+
+bool AMPGlassPane::ShatterInstant(FVector ExplosionOrigin,float Strength,int32 MaxParticles)
+{
+    if (!State || !GetWorld() || GetNetMode()==NM_Client || IsFullyShattered() ||
+        ExplosionOrigin.ContainsNaN() || !FMath::IsFinite(Strength) || Strength<=0) return false;
+    AMPGlassPane* Self=this;
+    BlastInternal(MakeArrayView(&Self,1),ExplosionOrigin,Strength,MaxParticles,128,nullptr,false);
+    return true;
+}
+
+int32 AMPGlassPane::ShatterInRadius(const UObject* WorldContextObject,FVector ExplosionOrigin,
+    float Radius,float Strength,int32 ParticleBudget)
+{
+    auto* World=GEngine?GEngine->GetWorldFromContextObject(WorldContextObject,EGetWorldErrorMode::ReturnNull):nullptr;
+    if (!World || World->GetNetMode()==NM_Client || ExplosionOrigin.ContainsNaN() ||
+        !FMath::IsFinite(Radius) || Radius<=0 || !FMath::IsFinite(Strength) || Strength<=0) return 0;
+    TArray<AMPGlassPane*> Targets;
+    for (TActorIterator<AMPGlassPane> It(World);It;++It)
+    {
+        auto* P=*It;
+        if (!IsValid(P) || !P->State || P->IsFullyShattered()) continue;
+        // Panes have no collision body. Test the closest point of the rotated
+        // rectangle, including edge hits where its centre is outside the blast.
+        const auto& T=P->GetActorTransform();
+        const auto H=P->State->Sheet.HalfSize;
+        const auto L=T.InverseTransformPosition(ExplosionOrigin);
+        const auto Nearest=T.TransformPosition({FMath::Clamp(L.X,-H.X,H.X),0,FMath::Clamp(L.Z,-H.Y,H.Y)});
+        if (FVector::DistSquared(Nearest,ExplosionOrigin)<=FMath::Square(double(Radius))) Targets.Add(P);
+    }
+    if (Targets.Num()) BlastInternal(Targets,ExplosionOrigin,Strength,ParticleBudget,32,nullptr,false);
+    return Targets.Num();
+}
+
+void AMPGlassPane::BlastInternal(TConstArrayView<AMPGlassPane*> Panes,FVector Origin,float Strength,
+    int32 Budget,int32 PerPane,const FMPGlassNetHit* Replay,bool bSilent)
+{
+    check(IsInGameThread() && Panes.Num());
+    Budget=FMath::Clamp(Budget,0,4096);
+    Strength=FMath::Clamp(Strength,1.f/85.f,3.f);
+    auto* FX=!bSilent && Budget && FApp::CanEverRender() && Panes[0]->GetNetMode()!=NM_DedicatedServer
+        ? IMPGlassFragmentRenderer::Find():nullptr;
+    TArray<FMPGlassWork,TInlineAllocator<1>> Jobs;
+    TArray<FMPGlassFragmentBatch,TInlineAllocator<1>> Batches;
+    Jobs.SetNum(Panes.Num());
+    for (int32 I=0;I<Panes.Num();++I)
+    {
+        auto* P=Panes[I];
+        auto& Job=Jobs[I];
+        const auto T=P->GetActorTransform();
+        const auto H=P->State->Sheet.HalfSize;
+        const auto WebSettings=P->State->Sheet.WebSettings;
+        const int32 Hits=Replay?Replay->Count:P->GetImpactCount()+1;
+        const int32 Cells=P->State->Sheet.Cells.Num();
+        const double Fraction=P->GetRemainingGlassFraction();
+        const int32 Limit=FMath::Min(PerPane,Budget/Panes.Num()+int32(I<Budget%Panes.Num()));
+        const int32 Count=Replay?Limit:FMath::Clamp(FMath::CeilToInt(Fraction*Limit),0,Limit);
+        Job.Hit=T.GetLocation();
+        Job.Direction=Replay?FRotator(FRotator::DecompressAxisFromShort(Replay->Z),
+            FRotator::DecompressAxisFromShort(Replay->X),0.).Vector():(Job.Hit-Origin).GetSafeNormal();
+        if (Job.Direction.IsNearlyZero()) Job.Direction=P->GetActorRightVector();
+        Job.Energy=Strength;
+        Job.Area=4.*H.X*H.Y*Fraction;
+        Job.bReplica=Replay!=nullptr;
+        Job.bSilent=bSilent;
+
+        // A pending surface worker owns its old snapshot. Invalidate its
+        // callback without waiting on the fracture graph or building a reset mesh.
+        P->ClearGlassEffects();
+        if (P->ViewTimer.IsValid()) P->GetWorldTimerManager().ClearTimer(P->ViewTimer);
+        P->SetActorTickEnabled(false);
+        if (Cells || P->State->SurfaceTask.IsValid() || P->State->Sheet.Impacts.Num())
+            P->State=MakeShared<FMPGlassState>();
+        auto& S=*P->State;
+        S.Sheet.HalfSize=H;
+        S.Sheet.WebSettings=WebSettings;
+        S.Sheet.RemainingFraction=0.;
+        S.BlastHits=Hits;
+        S.FinalCells=Cells;
+        S.LOD=P->ChooseLOD();
+        S.LastMode=EMPGlassEffect::Disabled;
+        Job.Serial=P->LocalSerial;
+        for (auto* Part:{P->RenderSurface.Get(),P->FlightMesh.Get(),P->Ground.Get()})
+            if (IsValid(Part))
+            {
+                Part->ClearSections();
+                Part->Commit(FBox(ForceInit),false);
+            }
+
+        if (!Replay && P->bNetReady && P->GetIsReplicated() && P->HasAuthority())
+        {
+            P->FlushNetDormancy();
+            auto& Hit=P->NetHit;
+            Hit.Phase=EMPGlassPhase::Shattered;
+            Hit.Count=Hits;
+            Hit.BlastBurst=uint8(Count+1);
+            Hit.Energy=uint8(FMath::RoundToInt(Strength*85.f));
+            const FRotator Rotation=Job.Direction.Rotation();
+            Hit.X=FRotator::CompressAxisToShort(Rotation.Yaw);
+            Hit.Z=FRotator::CompressAxisToShort(Rotation.Pitch);
+            P->ForceNetUpdate();
+        }
+
+        if (!Count || !FX || !FX->Ready(*P)) continue;
+        S.LastMode=EMPGlassEffect::Niagara;
+        FRandomStream Random(HashCombine(GetTypeHash(P->Seed),GetTypeHash(T.GetLocation())));
+        const double Width=FMath::Clamp(FMath::Sqrt(Job.Area/Count)*.55,3.,26.);
+        Job.Particles.Reserve(Count);
+        for (int32 J=0;J<Count;++J)
+        {
+            const FVector X=T.TransformPosition({H.X*Random.FRandRange(-1,1),0,H.Y*Random.FRandRange(-1,1)});
+            const FVector V=(Job.Direction*Random.FRandRange(280,650)+Random.VRand()*250.+
+                FVector(0,0,105))*Strength;
+            const double Height=FMath::Max(0.,X.Z-P->FloorWorldZ-.25);
+            const double Time=(V.Z+FMath::Sqrt(V.Z*V.Z+1960.*Height))/980.;
+            const double W=Width*Random.FRandRange(.45,1.35);
+            Job.Particles.Add({X,V,Random.VRand()*Random.FRandRange(8,28),
+                FVector4(W,W*Random.FRandRange(.35,.94),Height,0),
+                FLinearColor(.62f,.85f,.97f,Random.FRandRange(.29,.57)),Random.RandRange(0,2)});
+            Job.LandingSum+=X+V*Time-FVector(0,0,490.*Time*Time);
+            Job.FallTime+=Time;
+        }
+        S.PieceCount=S.NiagaraCount=Job.Launched=Count;
+        P->bUsedNiagara=true;
+        Batches.Add({P,Job.Particles});
+    }
+    if (Batches.Num()) FX->PublishBatch(Batches);
+    for (int32 I=0;I<Panes.Num();++I)
+        if (IsValid(Panes[I]) && Panes[I]->LocalSerial==Jobs[I].Serial) Panes[I]->DispatchHit(Jobs[I]);
+}
 
 void FMPGlassWork::PrepareGeometry()
 {
@@ -541,14 +737,17 @@ void FMPGlassWork::PrepareGeometry()
     }
     TArray<int32> Detached;
     Sheet.bPreservePane=bReplica && !bFinish;
+    const auto Before=Sheet.Impacts.Num();
     Sheet.Impact(Point,Energy,Detached);
+    bCracked=Sheet.Impacts.Num()>Before;
     if (bFinish && Sheet.AttachedCount)
     {
         // Even a last hit over an earlier local hole must open the entire pane.
         for (auto& Edge:Sheet.Bonds) if (Edge.bFrame) Edge.Strength=0;
         Sheet.ReleaseUnsupported(Detached);
     }
-    if (bSilent)
+    for (int32 Id:Detached) Area+=Sheet.Cells[Id].Area;
+    if (bSilent || Mode==EMPGlassEffect::Disabled)
     {
         if (!Sheet.AttachedCount)
         {
@@ -574,6 +773,7 @@ void FMPGlassWork::PrepareGeometry()
             S.Pivot+=Cell.Center*Weight;
             Mass+=Weight;
         }
+        S.Area=Mass;
         S.Pivot/=Mass;
         S.Center=T.TransformPosition(Plane(S.Pivot));
         const FVector Delta=S.Center-Hit;
@@ -594,7 +794,7 @@ void FMPGlassWork::PrepareSheet()
     const auto H=Sheet.HalfSize;
     const int32 LOD=State->LOD;
     if (bLODChange) for (auto& Zone:State->Cached) Zone={};
-    // Rebuild only dirty regions on the worker, then concatenate by material.
+    // Reuse immutable region streams. The proxy consumes these in material order.
     FRegion Next[RegionCount];
     auto RegionOf=[H](FVector2D P)
     {
@@ -627,13 +827,12 @@ void FMPGlassWork::PrepareSheet()
         if (bFaces)
         {
             Old.Faces=MoveTemp(Zone.Faces);
-            Old.Surface.ResetStreams();
-            Old.Fine.ResetStreams();
-            Old.Surface.Reserve(4*Old.Faces.Num());
+            FGlassMeshBatch Face,Fine;
+            Face.Reserve(4*Old.Faces.Num());
             for (const FIntPoint& Key:Old.Faces)
             {
                 const auto& Cell=Sheet.Cells[Key.X];
-                const int Start=Old.Surface.V.Num();
+                const int Start=Face.V.Num();
                 float Stress=0;
                 for (int32 Id:Cell.Edges) Stress=FMath::Max(Stress,Sheet.Bonds[Id].Visibility);
                 const double Tilt=.036*Stress*Stress;
@@ -647,37 +846,32 @@ void FMPGlassWork::PrepareSheet()
                 }
                 for (auto P:Cell.Polygon)
                 {
-                    Old.Surface.Vertex(Plane(P),Mask,Normal);
+                    Face.Vertex(Plane(P),Mask,Normal);
                 }
-                Old.Surface.Fan(Start);
-                if (LOD<2) DrawFineWeb(Old.Fine,Sheet,Cell);
+                Face.Fan(Start);
+                if (LOD<2) DrawFineWeb(Fine,Sheet,Cell);
             }
+            Old.FaceData=MakeShared<FGlassStreams>(MoveTemp(Face));
+            Old.FineData=MakeShared<FGlassStreams>(MoveTemp(Fine));
         }
         if (bLines)
         {
             Old.Lines=MoveTemp(Zone.Lines);
-            Old.Cracks.ResetStreams();
-            Old.Cracks.Reserve((LOD==2?4:20)*Old.Lines.Num());
-            for (const FIntPoint& Key:Old.Lines) DrawFracture(Old.Cracks,Sheet.Bonds[Key.X],Key.Y<0,LOD);
+            FGlassMeshBatch Lines;
+            Lines.Reserve((LOD==2?4:20)*Old.Lines.Num());
+            for (const FIntPoint& Key:Old.Lines) DrawFracture(Lines,Sheet.Bonds[Key.X],Key.Y<0,LOD);
+            Old.LineData=MakeShared<FGlassStreams>(MoveTemp(Lines));
         }
     }
     if (!Updated) return;
-    int32 FaceCount=0,LineCount=0;
+    Surface.Parts.Reserve(RegionCount);
+    Cracks.Parts.Reserve(RegionCount*2);
     for (const auto& Zone:State->Cached)
     {
-        FaceCount+=Zone.Surface.V.Num();
-        LineCount+=Zone.Cracks.V.Num()+Zone.Fine.V.Num();
+        Surface.AddRegion(Zone.FaceData);
+        Cracks.AddRegion(Zone.LineData);
+        Cracks.AddRegion(Zone.FineData);
     }
-    Surface.Reserve(FaceCount);
-    Cracks.Reserve(LineCount);
-    for (const auto& Zone:State->Cached)
-    {
-        Surface.Append(Zone.Surface);
-        Cracks.Append(Zone.Cracks);
-        Cracks.Append(Zone.Fine);
-    }
-    Surface.Seal();
-    Cracks.Seal();
 }
 
 void FMPGlassWork::PrepareFlight()
@@ -696,9 +890,7 @@ void FMPGlassWork::PrepareFlight()
         double Best=-1.;
         for (int32 i=Start;i<FMath::Min(Start+Settings.KeepOneIn,Count);++i)
         {
-            double Area=0;
-            for (int32 Id:State->Shards[i].Cells) Area+=Sheet.Cells[Id].Area;
-            const double Score=Area*(.6+.4*Sheet.Bonds[Sheet.Cells[State->Shards[i].Cells[0]].Edges[0]].Variation);
+            const double Score=State->Shards[i].Area*(.6+.4*Sheet.Bonds[Sheet.Cells[State->Shards[i].Cells[0]].Edges[0]].Variation);
             if (Score>Best) { Best=Score; Winner=i; }
         }
         // Carry the fractional budget between volleys instead of rounding
@@ -720,7 +912,21 @@ void FMPGlassWork::PrepareFlight()
     State->LODCredit=FMath::Max(-100,State->LODCredit-20*Selected);
     for (int32 i=0;i<Selected;++i)
         Keep[Candidates[int32((2LL*i+1)*Candidates.Num()/(2LL*Selected))]]=true;
-    State->Retained+=Selected;
+    // Split only particles that survived the same sparse and visual LOD selection.
+    TBitArray<> GPU(false,Count);
+    if (Mode==EMPGlassEffect::Hybrid || Mode==EMPGlassEffect::Niagara)
+    {
+        TArray<int32,TInlineAllocator<64>> Visible;
+        for(int32 I=0;I<Count;++I) if (!bSparse || Keep[I]) Visible.Add(I);
+        int32 Native=0;
+        if (Mode==EMPGlassEffect::Hybrid)
+        {
+            Visible.Sort([this](int32 A,int32 B){return State->Shards[A].Area>State->Shards[B].Area;});
+            Native=FMath::Clamp(FMath::RoundToInt(Visible.Num()*NativeFraction),0,Visible.Num());
+        }
+        Particles.Reserve(Visible.Num()-Native);
+        for (int32 I=Native;I<Visible.Num();++I) GPU[Visible[I]]=true;
+    }
     // Unsealed streams share a time origin. Only the immutable render snapshot
     // receives the optional back-face index suffix and 16-bit compression.
     Faces=MoveTemp(State->FlightFaces);
@@ -729,7 +935,7 @@ void FMPGlassWork::PrepareFlight()
     int32 Points=0,Edges=0;
     for (int32 i=0;i<Count;++i)
     {
-        if (bSparse && !Keep[i]) continue;
+        if (GPU[i] || (bSparse && !Keep[i])) continue;
         for (const int32 Id:State->Shards[i].Cells)
         {
             const auto& Cell=Sheet.Cells[Id];
@@ -751,6 +957,28 @@ void FMPGlassWork::PrepareFlight()
         if (bSparse && !Keep[ShardId]) continue;
         ++State->PieceCount;
         auto& S=State->Shards[ShardId];
+        ++Launched;
+        const double Floor=FloorWorldZ+.22+.022*(S.Cells[0]%23);
+        const double Height=FMath::Max(0.,S.Center.Z-Floor);
+        const double Vz=S.Velocity.Z;
+        const double Duration=(Vz+FMath::Sqrt(Vz*Vz+1960.*Height))/980.;
+        FVector Landing=S.Center+S.Velocity*Duration;
+        Landing.Z=Floor;
+        LastLanding=FMath::Max(LastLanding,Duration+S.Delay);
+        FallTime+=Duration+S.Delay;
+        LandingSum+=Landing;
+        if (GPU[ShardId])
+        {
+            ++State->NiagaraCount;
+            const double Width=FMath::Sqrt(S.Area*FMath::Abs(FragmentScale.X*FragmentScale.Z));
+            const int32 Key=S.Cells[0];
+            const auto Shade=FLinearColor::FromSRGBColor(Color);
+            const double Aspect=1.+(Key%7)*.105;
+            Particles.Add({S.Center,S.Velocity,FVector(4.+Key%17,-5.-Key%9,8.+Key%11),
+                FVector4(Width*Aspect,Width/Aspect,Height,S.Delay),
+                FLinearColor(.35f+.5f*Shade.R,.54f+.44f*Shade.G,.67f+.31f*Shade.B,.29f+.07f*(Key%5)),Key%3});
+            continue;
+        }
         const int32 FaceStart=Faces.V.Num();
         const int32 RimStart=Rims.V.Num();
         for (int32 Id:S.Cells)
@@ -798,13 +1026,6 @@ void FMPGlassWork::PrepareFlight()
                 }
             }
         }
-        const double Floor=FloorWorldZ+.22+.022*(S.Cells[0]%23);
-        const double Height=FMath::Max(0.,S.Center.Z-Floor);
-        const double Vz=S.Velocity.Z;
-        const double Duration=(Vz+FMath::Sqrt(Vz*Vz+1960.*Height))/980.;
-        FVector Landing=S.Center+S.Velocity*Duration;
-        Landing.Z=Floor;
-        LastLanding=FMath::Max(LastLanding,Duration+S.Delay);
         double RadiusSq=0;
         for (int32 i=FaceStart;i<Faces.V.Num();++i)
             RadiusSq=FMath::Max(RadiusSq,double(Faces.V[i].SizeSquared()));
@@ -819,6 +1040,7 @@ void FMPGlassWork::PrepareFlight()
         Faces.Bake(FaceStart,S,Duration,Landing);
         Rims.Bake(RimStart,S,Duration,Landing);
         if (!Keep[ShardId]) continue;
+        ++State->Retained;
 
         int32 Cursor=FaceStart;
         for (int32 Id:S.Cells)
@@ -907,9 +1129,31 @@ int32 AMPGlassPane::ShootInternal(TConstArrayView<FMPGlassShot> Shots,const FMPG
         Job.bFinish=Replay && Replay->Phase==EMPGlassPhase::Shattered;
         Job.Settings=Pane->GetShardSettings();
         auto& Data=*Job.State;
+        // A prior worker only reads the sheet and owns its render caches.
+        // Never mutate that graph until the reader has finished. The callback
+        // does not need to run first and cannot commit the superseded revision.
+        const bool Superseded=Data.SurfaceTask.IsValid();
+        ++Data.SurfaceRevision;
+        if (Superseded)
+        {
+            Data.SurfaceTask.Wait();
+            Data.SurfaceTask={};
+        }
         const int32 LOD=Pane->ChooseLOD();
-        Job.bLODChange=Data.LOD!=LOD;
+        Job.bLODChange=Superseded || Data.LOD!=LOD;
         Data.LOD=LOD;
+        Job.Serial=Pane->LocalSerial;
+        Job.Mode=Pane->FragmentMode;
+        Job.NativeFraction=FMath::Clamp(Pane->HybridNativeFraction,0.f,1.f);
+        if (Pane->bUseEffectLOD && Job.Mode==EMPGlassEffect::Hybrid)
+        {
+            if (LOD==1) Job.NativeFraction*=.5f;
+            if (LOD==2) Job.Mode=EMPGlassEffect::Niagara;
+            if (LOD==3) Job.Mode=EMPGlassEffect::Disabled;
+        }
+        if ((Job.Mode==EMPGlassEffect::Niagara || Job.Mode==EMPGlassEffect::Hybrid) &&
+            FApp::CanEverRender() && !Pane->PreloadGlassEffects()) Job.Mode=EMPGlassEffect::Native;
+        Data.LastMode=Job.Mode;
         const double Now=Pane->GetWorld()->GetTimeSeconds();
         if (Data.LandTimes.IsEmpty())
         {
@@ -946,13 +1190,16 @@ int32 AMPGlassPane::ShootInternal(TConstArrayView<FMPGlassShot> Shots,const FMPG
         Targets.Add(Pane);
     }
     if (!Jobs.Num()) return 0;
+    static const bool ForceAsync=FParse::Param(FCommandLine::Get(),TEXT("GlassAsync"));
+    const bool Defer=Jobs.Num()==1 && !bSilent && (ForceAsync || Targets[0]->bAsyncSurface);
     auto Prepare=[&](int32 Id)
     {
         auto& Work=Jobs[Id];
         Work.PrepareGeometry();
         const double Time=bProfile?FPlatformTime::Seconds():0.;
-        Work.PrepareSheet();
-        if (Work.bFinish && !Work.Updated) Work.Updated=1; // Clear a late joiner’s intact quad.
+        Work.bDeferred=Defer && Work.State->Sheet.AttachedCount>0;
+        if (!Work.bDeferred) Work.PrepareSheet();
+        if (!Work.State->Sheet.AttachedCount && !Work.Updated) Work.Updated=1;
         if (bProfile)
         {
             Work.GeometryMs=1000*(Time-Begin);
@@ -968,6 +1215,28 @@ int32 AMPGlassPane::ShootInternal(TConstArrayView<FMPGlassShot> Shots,const FMPG
         Targets[i]->ApplyHit(Job);
         if (!Replay) Targets[i]->NotifyNetHit(Job.Hit,Job.Direction,Job.Energy);
     }
+    if (FApp::CanEverRender())
+    {
+        TArray<FMPGlassFragmentBatch,TInlineAllocator<16>> Batches;
+        IMPGlassFragmentRenderer* Backend=nullptr;
+        for (int32 I=0;I<Jobs.Num();++I)
+        {
+            if (Jobs[I].Particles.IsEmpty()) continue;
+            if (!Backend && !(Backend=IMPGlassFragmentRenderer::Find())) break;
+            auto* Pane=Targets[I];
+            if (Batches.Num() && Batches[0].Pane->GetWorld()!=Pane->GetWorld())
+            {
+                Backend->PublishBatch(Batches);
+                Batches.Reset();
+            }
+            Batches.Add({Pane,Jobs[I].Particles});
+            Pane->bUsedNiagara=true;
+        }
+        if (Batches.Num()) Backend->PublishBatch(Batches);
+    }
+    // Listeners may destroy or reset a neighbour. Complete all commits before callbacks.
+    for (int32 I=0;I<Jobs.Num();++I)
+        if (IsValid(Targets[I]) && Targets[I]->LocalSerial==Jobs[I].Serial) Targets[I]->DispatchHit(Jobs[I]);
     if (bProfile)
     {
         const double Total=1000*(FPlatformTime::Seconds()-Begin);
@@ -979,22 +1248,165 @@ int32 AMPGlassPane::ShootInternal(TConstArrayView<FMPGlassShot> Shots,const FMPG
     return Jobs.Num();
 }
 
-void AMPGlassPane::ApplyHit(FMPGlassWork& Work)
+void AMPGlassPane::DispatchHit(const FMPGlassWork& Work)
+{
+    if (Work.bSilent) return;
+    FMPGlassEventData Data;
+    Data.Pane=this;
+    Data.bRemote=Work.bReplica;
+    Data.HitLocation=Work.Hit;
+    Data.ShotDirection=Work.Direction;
+    Data.HitNormal=GetActorRightVector();
+    if ((Data.HitNormal|Data.ShotDirection)>0) Data.HitNormal*=-1.;
+    Data.HitCount=GetImpactCount();
+    Data.Energy=Work.Energy;
+    Data.DetachedArea=Work.Area;
+    Data.ShardCount=Work.Launched;
+    Data.RemainingGlassFraction=GetRemainingGlassFraction();
+    Data.bFullyShattered=IsFullyShattered();
+    if (AudioProfile)
+    {
+        const float Intensity=FMath::Clamp(.2f+.45f*Data.Energy,.15f,1.f);
+        const float Weight=FMath::Clamp(.24f+FMath::Sqrt(Work.Area/6000.f),.24f,1.f);
+        PlayGlassSound(AudioProfile->ImpactSound,Work.Hit,Intensity);
+        if (Data.bFullyShattered) PlayGlassSound(AudioProfile->CollapseSound,GetActorLocation(),Weight);
+        else
+        {
+            if (Work.bCracked) PlayGlassSound(AudioProfile->CrackSound,Work.Hit,Intensity);
+            if (Work.Area>0) PlayGlassSound(AudioProfile->ChipSound,Work.Hit,Weight);
+        }
+    }
+    if (Work.Launched>0 && (OnGlassDebrisLanded.IsBound() || (AudioProfile && AudioProfile->LandingSound)))
+    {
+        const double Now=GetWorld()->GetTimeSeconds();
+        const double Time=FMath::Max(NextLandingSound,Now+Work.FallTime/Work.Launched);
+        Data.LandingLocation=Work.LandingSum/Work.Launched;
+        const double Window=AudioProfile?FMath::Clamp(AudioProfile->LandingInterval,0.f,.5f):.09;
+        auto* Existing=Landings.FindByPredicate([&](auto& L){return FMath::Abs(L.Key-Time)<=Window;});
+        if (Existing)
+        {
+            auto& Other=Existing->Value;
+            const int32 Total=Other.ShardCount+Data.ShardCount;
+            Other.LandingLocation=(Other.LandingLocation*Other.ShardCount+Data.LandingLocation*Data.ShardCount)/Total;
+            Other.ShardCount=Total;
+            Other.DetachedArea+=Data.DetachedArea;
+        }
+        else Landings.Emplace(Time,Data);
+        Landings.Sort([](const auto& A,const auto& B){return A.Key<B.Key;});
+        GetWorldTimerManager().SetTimer(DebrisSoundTimer,this,&AMPGlassPane::FinishDebrisSound,
+            float(FMath::Max(.001,Landings[0].Key-Now)),false);
+    }
+    const auto Serial=LocalSerial;
+    OnGlassHit.Broadcast(Data);
+    if (Work.bCracked && Serial==LocalSerial) OnGlassCracked.Broadcast(Data);
+    if (Work.Area>0 && Serial==LocalSerial) OnGlassChipped.Broadcast(Data);
+    if (Data.bFullyShattered && Serial==LocalSerial) OnGlassShattered.Broadcast(Data);
+}
+
+void AMPGlassPane::QueueSurface(const FMPGlassWork& Work)
+{
+    const TWeakObjectPtr<AMPGlassPane> Weak(this);
+    auto Snapshot=State;
+    const auto Revision=State->SurfaceRevision;
+    const auto Serial=LocalSerial;
+    const auto Frame=GFrameCounter;
+    const double Time=IsBenchmark()?FPlatformTime::Seconds():0.;
+    auto Mesh=MakeShared<FMPGlassWork>();
+    Mesh->State=Snapshot.Get();
+    Mesh->Color=Work.Color;
+    Mesh->bLODChange=Work.bLODChange;
+    State->SurfaceTask=UE::Tasks::Launch(UE_SOURCE_LOCATION,[Snapshot,Mesh,Weak,Revision,Serial,Frame,Time]()
+    {
+        Mesh->PrepareSheet();
+        AsyncTask(ENamedThreads::GameThread,[Snapshot,Mesh,Weak,Revision,Serial,Frame,Time]()
+        {
+            auto* Pane=Weak.Get();
+            if (!Pane || Pane->LocalSerial!=Serial || Pane->State!=Snapshot || Snapshot->SurfaceRevision!=Revision) return;
+            Snapshot->SurfaceTask={};
+            Pane->PublishSurface(*Mesh);
+            if (Time>0) UE_LOG(LogTemp,Display,TEXT("MPVisual %llu %.6f"),uint64(GFrameCounter-Frame),1000*(FPlatformTime::Seconds()-Time));
+        });
+    });
+}
+
+void AMPGlassPane::PublishSurface(FMPGlassWork& Work)
 {
     State->UpdatedRegions=Work.Updated;
-    const double Start=IsBenchmark()?FPlatformTime::Seconds():0.;
     if (Work.Updated)
     {
         RenderSurface->SetSection(0,MoveTemp(Work.Surface));
         RenderSurface->SetSection(1,MoveTemp(Work.Cracks));
         RenderSurface->Commit(State->SurfaceBounds,false);
     }
+}
+
+void AMPGlassPane::ApplyHit(FMPGlassWork& Work)
+{
+    const double Start=IsBenchmark()?FPlatformTime::Seconds():0.;
+    if (Work.bDeferred) QueueSurface(Work);
+    else PublishSurface(Work);
     if (IsBenchmark()) Work.SurfaceMs+=1000*(FPlatformTime::Seconds()-Start);
-    if (!ViewTimer.IsValid())
-        GetWorldTimerManager().SetTimer(ViewTimer,this,&AMPGlassPane::RefreshLOD,.125f,true);
+    ScheduleView();
+    if (Work.bLODChange) RefreshOptics(State->LOD);
     if (Work.bLODChange && (State->LOD==3 || (Work.Faces.V.IsEmpty() && State->LandTimes.IsEmpty())))
         UpdateGround();
-    if (Work.Faces.V.IsEmpty()) return;
+    ApplyFragments(Work);
+}
+
+void AMPGlassPane::ScheduleView()
+{
+    if (!ViewTimer.IsValid())
+    {
+        // Phase the first poll across a period. Subsequent camera checks keep
+        // their original cadence. Shot LOD is always evaluated immediately.
+        static uint32 Phase=0;
+        static const bool Immediate=FParse::Param(FCommandLine::Get(),TEXT("GlassImmediate"));
+        const int32 Slot=GroupPhase>=0?GroupPhase:int32(Phase++%8);
+        const float Delay=Immediate?.125f:float(1+Slot)*(.125f/8);
+        GetWorldTimerManager().SetTimer(ViewTimer,this,&AMPGlassPane::RefreshLOD,.125f,true,Delay);
+    }
+}
+
+void AMPGlassPane::SetOpticalPair(UGlassRenderComponent* Mesh,bool Far,bool Cluster)
+{
+    UMaterialInterface* Surface=GlassMaterial;
+    if (Far)
+    {
+        auto* Base=UMaterialInstanceDynamic::Create(OpticsMaterials[6],Mesh);
+        Base->CopyMaterialUniformParameters(GlassMaterial);
+        Surface=Base;
+    }
+    Mesh->SetMaterial(0,Surface);
+    auto* Flight=UMaterialInstanceDynamic::Create(Far?OpticsMaterials[7].Get():FlightGlass.Get(),Mesh);
+    Flight->CopyMaterialUniformParameters(GlassMaterial);
+    if (Cluster) Mesh->SetMaterial(2,Flight);
+    else
+    {
+        FlightInstance=Flight;
+        if (IsValid(Ground)) Ground->SetMaterial(0,Surface);
+        if (IsValid(FlightMesh)) FlightMesh->SetMaterial(2,Flight);
+    }
+}
+
+void AMPGlassPane::RefreshOptics(int32 LOD)
+{
+    const bool Far=bFarOptics && LOD>=2 && GlassMaterial && OpticsMaterials.Num()==8 &&
+        FlightGlass==OpticsMaterials[5] && OpticsMaterials[6] && OpticsMaterials[7];
+    if (bUsingFar==Far) return;
+    bUsingFar=Far;
+    SetOpticalPair(RenderSurface,Far,false);
+}
+
+void AMPGlassPane::ApplyFragments(FMPGlassWork& Work)
+{
+    if (Work.Faces.V.IsEmpty())
+    {
+        if (Work.Launched)
+        {
+            ScheduleLanding(GetWorld()->GetTimeSeconds()+Work.LastLanding);
+        }
+        return;
+    }
     if (!FlightInstance)
     {
         auto* Instance=UMaterialInstanceDynamic::Create(FlightGlass,this);
@@ -1023,8 +1435,16 @@ void AMPGlassPane::ApplyHit(FMPGlassWork& Work)
     Part->SetSection(1,MoveTemp(Work.Rims));
     Part->Commit(State->FlightBounds,true);
     if (!Part->IsRegistered()) Part->RegisterComponent();
-    State->LandTimes.Add(Now+Work.LastLanding);
-    SetActorTickEnabled(true);
+    ScheduleLanding(Now+Work.LastLanding);
+}
+
+void AMPGlassPane::ScheduleLanding(double Deadline)
+{
+    State->NextLanding=FMath::Min(State->NextLanding,Deadline);
+    State->LandTimes.Add(Deadline);
+    // Grouped native panes share the world's post-actor update. Derived classes
+    // retain normal actor ticks (including Blueprint Event Tick).
+    if (!RenderGroupSize || GetClass()!=StaticClass()) SetActorTickEnabled(true);
 }
 
 void AMPGlassPane::Tick(float Dt)
@@ -1032,36 +1452,51 @@ void AMPGlassPane::Tick(float Dt)
     const double Begin=IsBenchmark()?FPlatformTime::Seconds():0.;
     Super::Tick(Dt);
     if (!State) return;
-    const double Now=GetWorld()->GetTimeSeconds();
-    for (int i=State->LandTimes.Num()-1;i>=0;--i)
-    {
-        if (Now<State->LandTimes[i]) continue;
-        ++State->Settled;
-        State->LandTimes.RemoveAtSwap(i);
-    }
-    if (State->LandTimes.IsEmpty())
-    {
-        SetActorTickEnabled(false);
-        FlightMesh->ClearSections();
-        FlightMesh->Commit(FBox(ForceInit),false);
-        State->FlightBounds.Init();
-        State->FlightFaces={};
-        State->FlightRims={};
-        State->BackBevels.Empty();
-        UpdateGround();
-    }
+    AdvanceLandings(GetWorld()->GetTimeSeconds());
     if (IsBenchmark())
     {
         UE_LOG(LogTemp,Display,TEXT("MPBench tick %.5f %d"),1000*(FPlatformTime::Seconds()-Begin),GetDetachedCount());
     }
 }
 
+void AMPGlassPane::AdvanceLandings(double Now)
+{
+    if (!State || Now<State->NextLanding) return;
+    State->NextLanding=DBL_MAX;
+    for (int i=State->LandTimes.Num()-1;i>=0;--i)
+    {
+        if (Now<State->LandTimes[i])
+        {
+            State->NextLanding=FMath::Min(State->NextLanding,State->LandTimes[i]);
+            continue;
+        }
+        ++State->Settled;
+        State->LandTimes.RemoveAtSwap(i);
+    }
+    if (State->LandTimes.IsEmpty())
+    {
+        SetActorTickEnabled(false);
+        if (IsValid(FlightMesh))
+        {
+            FlightMesh->ClearSections();
+            FlightMesh->Commit(FBox(ForceInit),false);
+        }
+        State->FlightBounds.Init();
+        State->FlightFaces={};
+        State->FlightRims={};
+        State->BackBevels.Empty();
+        UpdateGround();
+    }
+}
+
 void AMPGlassPane::RefreshLOD()
 {
-    if (!State) return;
+    if (!State || State->SurfaceTask.IsValid()) return;
     const int32 LOD=ChooseLOD();
     if (LOD==State->LOD) return;
     State->LOD=LOD;
+    RefreshOptics(LOD);
+    if (!GetImpactCount()) return;
     if (!IsFullyShattered())
     {
         FMPGlassWork Work;
@@ -1099,7 +1534,7 @@ void AMPGlassPane::UpdateGround()
         Ground->SetAbsolute(true,true,true);
         Ground->SetSourceOnly(RenderSurface->IsSourceOnly());
     }
-    Ground->SetMaterial(0,GlassMaterial);
+    Ground->SetMaterial(0,RenderSurface->GetMaterial(0));
     Ground->SetMaterial(1,EdgeMaterial);
     FGlassMeshBatch Faces,Rims;
     const auto& Points=State->FloorPoints;

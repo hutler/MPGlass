@@ -25,6 +25,8 @@ FIntPoint VertexKey(FVector2D P)
 
 void FSheet::Generate(FVector2D Origin, int32 Seed)
 {
+    Grid.Empty();
+    Queries=Indexed=0;
     Cells.Reset();
     Bonds.Reset();
     Impacts.Reset();
@@ -164,6 +166,29 @@ bool FCell::Contains(FVector2D P) const
 int32 FSheet::FindCell(FVector2D P) const
 {
     if (FMath::Abs(P.X)>HalfSize.X || FMath::Abs(P.Y)>HalfSize.Y) return INDEX_NONE;
+    static const bool Linear=FParse::Param(FCommandLine::Get(),TEXT("GlassLinear"));
+    if (!Linear && Cells.Num()>=256 && (Grid.Num() || ++Queries>=32))
+    {
+        if (!Grid.Num()) Grid.SetNum(GridSide*GridSide);
+        const auto Bin=[this](FVector2D Pt)
+        {
+            return FIntPoint(FMath::Clamp(int((Pt.X/HalfSize.X+1.)*GridSide*.5),0,GridSide-1),
+                             FMath::Clamp(int((Pt.Y/HalfSize.Y+1.)*GridSide*.5),0,GridSide-1));
+        };
+        for (;Indexed<Cells.Num();++Indexed)
+        {
+            const auto& Cell=Cells[Indexed];
+            if (!Cell.bAttached) continue;
+            const auto Box=Cell.Bounds.ExpandBy(1.e-7);
+            const auto Min=Bin(Box.Min),Max=Bin(Box.Max);
+            for (int Y=Min.Y;Y<=Max.Y;++Y)
+                for (int X=Min.X;X<=Max.X;++X) Grid[Y*GridSide+X].Add(Indexed);
+        }
+        const auto At=Bin(P);
+        for (int i:Grid[At.Y*GridSide+At.X])
+            if (Cells[i].bAttached && Cells[i].Contains(P)) return i;
+        return INDEX_NONE;
+    }
     for (int i=0;i<Cells.Num();++i)
         if (Cells[i].bAttached && Cells[i].Contains(P)) return i;
     return INDEX_NONE;
@@ -171,6 +196,8 @@ int32 FSheet::FindCell(FVector2D P) const
 
 void FSheet::Impact(FVector2D P, float Energy, TArray<int32>& Detached)
 {
+    static const bool Profile=FParse::Param(FCommandLine::Get(),TEXT("GlassBench"));
+    const double Start=Profile?FPlatformTime::Seconds():0;
     if (Energy<=0) return;
     int32 Hit=FindCell(P);
     if (Hit==INDEX_NONE) return;
@@ -180,8 +207,11 @@ void FSheet::Impact(FVector2D P, float Energy, TArray<int32>& Detached)
     const int32 Web=Impacts.Add(P);
     if (Web>0)
     {
+        const double Cut=Profile?FPlatformTime::Seconds():0;
         CutWeb(P,Power);
+        const double Lookup=Profile?FPlatformTime::Seconds():0;
         Hit=FindCell(P);
+        if (Profile) UE_LOG(LogTemp,Display,TEXT("MPCut %.6f %.6f"),1000*(Lookup-Cut),1000*(FPlatformTime::Seconds()-Lookup+Cut-Start));
         check(Hit!=INDEX_NONE);
     }
     const double Fatigue=1.-SupportFraction;
